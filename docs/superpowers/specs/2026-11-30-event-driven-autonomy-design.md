@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-30
 **Source:** owner discussion about token use, hidden background calls, emotional continuity, memory continuity and autonomous work.
-**Status:** awaiting owner approval.
+**Status:** approved 2026-12-01.
 
 ## Intent
 
