@@ -141,6 +141,7 @@ export interface WikiOptions {
   sourceSegmentBudget?: (prefix: string, context: WikiRunContext) => Promise<number>;
   now?: () => number;
   run?: GitRunner;
+  onSkip?: (reason: string) => void;
   onWarning?: (m: string) => void;
 }
 
@@ -234,13 +235,15 @@ export class Wiki {
 
   /** The work the scheduler may start now; see `dueWikiWork`. */
   async dueWork(now: number, cadenceDue: boolean): Promise<"bootstrap" | "scheduled" | null> {
-    if (!this.opened) { this.start(); return null; }
+    if (!this.opened) { this.start(); this.opts.onSkip?.("not-open"); return null; }
     const gate = (await this.stateStore.read())?.nextAttemptAt ?? null;
-    if (gate !== null && now < gate) return null;
+    if (gate !== null && now < gate) { this.opts.onSkip?.("backoff"); return null; }
     // Only a pending bootstrap can start off-cadence; an idle wiki reads no history between runs.
-    if (!cadenceDue && this.lastStatus && this.lastStatus.bootstrap !== "pending") return null;
+    if (!cadenceDue && this.lastStatus && this.lastStatus.bootstrap !== "pending") { this.opts.onSkip?.("not-due"); return null; }
     const { bootstrap, bootstrapDeferred } = await this.status();
-    return dueWikiWork({ bootstrap, gate, now, cadenceDue, bootstrapDeferred });
+    const work = dueWikiWork({ bootstrap, gate, now, cadenceDue, bootstrapDeferred });
+    if (!work) this.opts.onSkip?.(cadenceDue ? "no-work" : "not-due");
+    return work;
   }
 
   async status(): Promise<WikiStatus> {

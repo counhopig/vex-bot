@@ -150,6 +150,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         return maxUserPromptBytes(backgroundModel, systemPrompt, tools, prefix);
       },
       ...(opts.wikiGitRunner ? { run: opts.wikiGitRunner } : {}),
+      onSkip: (reason) => log.debug({ source: "wiki", reason }, "background check found no work"),
       onWarning: (message) => log.warn(message),
     }) : undefined;
     // The wiki's clone is written only through the wiki's own tools, never by general file tools.
@@ -222,6 +223,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       },
       deliver: async (text, signal) => { signal.throwIfAborted(); log.info({ chars: text.length }, "watchdog reported to the owner"); await ownerDelivery.inject(text, signal); },
       admit: (request) => triggers.admit(request),
+      onSkip: (reason) => log.debug({ source: "watchdog", reason }, "background check found no work"),
     });
     const consolidation = createConsolidation({
       workspace: config.workspace,
@@ -237,6 +239,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
         log.info({ kind: "consolidation", ms: Date.now() - startedAt, chars: reply.length }, "background run finished");
         return reply;
       },
+      onSkip: (reason) => log.debug({ source: "consolidation", reason }, "background check found no work"),
     });
     scheduler = new Scheduler({ dataDir: paths.home, workspace: config.workspace,
       heartbeat: { every: config.heartbeat?.every ?? SCHEDULER_DEFAULTS.heartbeatEvery, activeHours: config.heartbeat?.activeHours ?? SCHEDULER_DEFAULTS.activeHours },
@@ -244,6 +247,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       outreach: { enabled: config.persona?.outreach?.enabled ?? true, checkEvery: config.persona?.outreach?.checkEvery ?? SCHEDULER_DEFAULTS.outreachEvery },
       ...(config.watchdog?.enabled === false ? {} : { watchdog: { every: watchdogEvery } }),
       ...(wikiConfig ? { wiki: { every: wikiConfig.every } } : {}),
+      onSkip: (reason) => log.debug({ source: "heartbeat", reason }, "background check found no work"),
       hooks: {
         checkWatchdog,
         log: (err) => log.warn({ err }, "scheduled task failed"),
@@ -262,7 +266,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           return message;
         },
         deliverHeartbeat: async (text, signal) => { signal.throwIfAborted(); log.info({ chars: text.length }, "heartbeat reported to the owner"); await ownerDelivery.inject(text, signal); },
-        checkOutreach: createOutreachCheck({ persona, log, wechat: () => wechatRuntime?.channel, session: () => sessions.get(WECHAT_SESSION_KEY), inbound: () => wechatInbound, admit: (request) => triggers.admit(request) }),
+        checkOutreach: createOutreachCheck({ persona, log, wechat: () => wechatRuntime?.channel, session: () => sessions.get(WECHAT_SESSION_KEY), inbound: () => wechatInbound, admit: (request) => triggers.admit(request),
+          onSkip: (reason) => log.debug({ source: "proactive chat", reason }, "background check found no work") }),
         wikiWork: async (now, cadenceDue) => wiki ? wiki.dueWork(now, cadenceDue) : null,
         runWiki: async (work, signal) => {
           if (!triggers.admit({ source: "wiki", title: work === "bootstrap" ? "Wiki bootstrap" : "Scheduled wiki run", text: "Compile the notes written since the last run into the wiki." })) return;

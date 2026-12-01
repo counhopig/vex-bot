@@ -40,6 +40,8 @@ export interface SchedulerOptions {
   watchdog?: { every: string };
   /** Wiki cadence: a duration like "6h" or a cron expression like "0 4 * * *". */
   wiki?: { every: string };
+  /** Reports a heartbeat wakeup that has no admitted work. */
+  onSkip?: (reason: string) => void;
 }
 /** Built-in cadences used when the configuration leaves them out. */
 export const SCHEDULER_DEFAULTS = {
@@ -122,6 +124,7 @@ export class Scheduler {
     const heartbeat: SystemJob = { at: now + heartbeatEvery, due: (at) => {
       heartbeat.at = at + heartbeatEvery;
       if (activeAt(at, activeHours)) this.launch("heartbeat", () => this.heartbeat());
+      else options.onSkip?.("inactive");
     } };
     const consolidate: SystemJob = { at: next(consolidation, now), due: (at) => {
       consolidate.at = next(consolidation, at);
@@ -288,8 +291,9 @@ export class Scheduler {
   }
   private async heartbeat(): Promise<void> {
     let text: string;
-    try { text = await readFile(join(this.options.workspace, "HEARTBEAT.md"), "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-    if (!text.trim() || this.stopped) return;
+    try { text = await readFile(join(this.options.workspace, "HEARTBEAT.md"), "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") { this.options.onSkip?.("blank"); return; } throw error; }
+    if (!text.trim()) { this.options.onSkip?.("blank"); return; }
+    if (this.stopped) return;
     if (!this.admit({ source: "heartbeat", title: "Heartbeat check", text })) return;
     const message = await this.options.hooks.runHeartbeat("Read HEARTBEAT.md in the workspace and check each item. Then call heartbeat_report exactly once: notify=false when there is nothing to tell the owner, or notify=true with the message to send them.", this.abort.signal);
     if (!this.stopped && message) await this.options.hooks.deliverHeartbeat(message, this.abort.signal);

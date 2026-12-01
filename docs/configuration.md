@@ -44,7 +44,7 @@ Only the keys below are accepted; an unknown or misspelt key at any level fails 
 |---|---|---|
 | `model.provider`, `model.id` | required | Primary model. IDs are case-sensitive; an unknown ID fails and lists the valid ones |
 | `model.thinking` | provider default | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `backgroundModel` | same as `model` | Titles, compaction summaries, heartbeat, consolidation, sub-agents in background runs |
+| `backgroundModel` | same as `model` | Compaction summaries and memory digests, Heartbeat, consolidation, Wiki and Watchdog runs |
 | `providers.<name>.apiKey` | — | Falls back to the provider's environment variable |
 | `providers.<name>.api` | — | `openai-completions` or `anthropic-messages`; required for custom providers |
 | `providers.<name>.baseUrl` | — | Endpoint of a custom provider |
@@ -63,12 +63,12 @@ Only the keys below are accepted; an unknown or misspelt key at any level fails 
 | `tools.sandbox.helper` | `dist/native/vex-sandbox`, else `vex-sandbox` on `PATH` | The Landlock helper binary |
 | `bashEnvPassthrough` | `[]` | Extra environment variables visible to shell commands |
 | `compaction.threshold` | `0.7` | Share of the context window that triggers compaction (0–1) |
-| `memory.consolidateAt` | `03:00` | Daily consolidation time, `HH:mm` |
+| `memory.consolidateAt` | `03:00` | Daily consolidation time, `HH:mm`; only new or changed daily-note content starts a model run |
 | `heartbeat.every` | `30m` | Interval, a positive integer plus `s`, `m`, `h` or `d` |
 | `heartbeat.activeHours` | `["08:00", "22:00"]` | Heartbeat window; the watchdog runs inside it too |
 | `watchdog.enabled` | `true` | Periodic check of recent run traces for failures the owner should hear about |
 | `watchdog.every` | `1h` | Same duration format as `heartbeat.every` |
-| `triggers.recordOnly` | none | Sources whose work is recorded instead of run: `scheduled task`, `missed scheduled task`, `heartbeat`, `proactive chat`, `wiki`, `watchdog`. Recorded work is listed in WebChat and nothing else happens. Unknown names fail validation. Needs a restart |
+| `triggers.recordOnly` | none | Sources whose locally admitted work is recorded instead of run: `scheduled task`, `missed scheduled task`, `heartbeat`, `proactive chat`, `consolidation`, `wiki`, `watchdog`. Recorded work is listed in WebChat and nothing else happens. Unknown names fail validation. Needs a restart |
 | `triggers.allow` | none | Sources that may act although they are built to record first. Every built-in source already acts; this exists for a source added to the registry with `defaultMode: "record"`. A source cannot be both recorded and allowed |
 | `persona.sleep` | `["23:00", "07:00"]` | Rest hours; may cross midnight |
 | `persona.outreach.enabled` | `true` | Proactive conversations |
@@ -109,6 +109,8 @@ Default tool policy: `web_fetch`, `web_search`, `memory_search`, `vault_search`,
 ## Models
 
 Built-in providers (DeepSeek, Kimi, MiniMax, Zhipu, Qwen, Xiaomi, OpenRouter and the others in the installed pi-ai registry) are referenced by `provider` and `id`. Any OpenAI- or Anthropic-compatible endpoint is declared under `providers` with `api` and `baseUrl`. A model can see images only when it declares `input: [text, image]`; the built-in image skill requires such a model.
+
+`backgroundModel` keeps its compatibility fallback to the complete `model` selection. To reduce background cost, deliberately configure a cheaper model that can handle compaction JSON and the relevant tool calls; Vex never silently selects or substitutes one. Owner conversations and owner-started tasks continue to use the main model. Initial WebChat titles are derived locally and use neither model.
 
 ## Jev link intent
 
@@ -153,16 +155,16 @@ Edit these Markdown files to shape Vex; the next message sees the change. WebCha
 
 | File | Purpose | Loaded |
 |---|---|---|
-| `SOUL.md` | Persona, tone, rules (200 lines) | Every turn |
-| `USER.md` | What Vex knows about the owner (200 lines) | Every turn |
-| `MEMORY.md` | Distilled long-term facts and decisions (100 lines) | Every turn |
+| `SOUL.md` | Persona, tone, rules (200 lines) | Interactive, Heartbeat and owner-task requests |
+| `USER.md` | What Vex knows about the owner (200 lines) | Interactive, Heartbeat, owner-task and consolidation requests |
+| `MEMORY.md` | Distilled long-term facts and decisions (100 lines) | Interactive, Heartbeat, owner-task and consolidation requests |
 | `HEARTBEAT.md` | Checklist for periodic checks, and the place for any instructions to the heartbeat; empty skips the model call | At each heartbeat |
 | `memory/YYYY-MM-DD.md` | Daily notes written by the agent; editable in WebChat under Memory | Through `memory_search` |
 | `skills/<name>/SKILL.md` | Custom skills | Name and description every turn, body on demand |
 
 The line limits in brackets are how much of each file the model sees; when a save in WebChat goes over a limit, the page says so (the file is still saved). The agent's own `write` and `edit` calls cannot take `MEMORY.md` past 100 lines or 32 KB; it has to merge or remove older entries first. Templates for these files are created on first start.
 
-The heartbeat's fixed one-line instruction tells the agent to read `HEARTBEAT.md` and to report the result through its `heartbeat_report` tool (nothing to tell, or a message for the owner), so put your own heartbeat instructions in `HEARTBEAT.md`. An older `HEARTBEAT.md` that asks for a `HEARTBEAT_OK` reply keeps working. The operating instructions at the top of every system prompt (workspace layout, memory conventions, approval rules, replying in the owner's language), the instructions for memory consolidation and proactive chat, and the internal prompts for compaction, conversation titles, the mood phrasing and the link summaries are built in; shape Vex's personality and habits through `SOUL.md` instead.
+The heartbeat's fixed one-line instruction tells the agent to read `HEARTBEAT.md` and to report the result through its `heartbeat_report` tool (nothing to tell, or a message for the owner), so put your own heartbeat instructions in `HEARTBEAT.md`. An older `HEARTBEAT.md` that asks for a `HEARTBEAT_OK` reply keeps working. Operating instructions are assembled for each run profile: workspace and owner files go only to the profiles that need them, while Wiki remains compiler-only and Watchdog loads no resident persona or memory. The instructions for memory consolidation and proactive chat, and the internal prompts for compaction, mood phrasing and link summaries, are built in; initial conversation titles are derived locally. Shape Vex's personality and habits through `SOUL.md` instead.
 
 ## Skills
 
@@ -307,7 +309,7 @@ Ask Vex in conversation: "remind me at 18:00 every weekday to stretch". The `sch
 
 ## Recorded triggers
 
-Every piece of work Vex starts on its own is a trigger: a scheduled message, a heartbeat, a proactive chat, a wiki run, a watchdog check. Listing a source in `triggers.recordOnly` keeps it on its timetable but stops it from doing anything; what it was about to do — the prompt, the HEARTBEAT.md it read, the runs the watchdog would have looked into — is written to `triggers.jsonl` and listed in WebChat under the approval cards, newest first.
+Every piece of work Vex starts on its own is a trigger: a scheduled message, a heartbeat, a proactive chat, memory consolidation, a wiki run, a watchdog check. Listing a source in `triggers.recordOnly` keeps it on its timetable but stops admitted work from running; what it was about to do — the prompt, the HEARTBEAT.md it read, the runs the watchdog would have looked into — is written to `triggers.jsonl` and listed in WebChat under the approval cards, newest first. A local check that finds no work is not recorded here and creates no run trace.
 
 ```yaml
 triggers:

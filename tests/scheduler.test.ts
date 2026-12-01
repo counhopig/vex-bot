@@ -114,6 +114,38 @@ describe("scheduler", () => {
     f.advance(10 * 3_600_000); await f.scheduler.tick(); await settle(); expect(f.hooks.runHeartbeat).toHaveBeenCalledTimes(2);
   });
 
+  it("reports inactive and blank heartbeats without starting or recording a run", async () => {
+    const inactiveSkip = vi.fn();
+    const inactiveAdmit = vi.fn(() => false);
+    const inactive = await fixture({ onSkip: inactiveSkip }, { admitTrigger: inactiveAdmit });
+    await inactive.scheduler.start();
+    inactive.advance(10 * 3_600_000);
+    await inactive.scheduler.tick();
+    await inactive.flush();
+
+    expect(inactiveSkip).toHaveBeenCalledWith("inactive");
+    expect(inactive.hooks.runHeartbeat).not.toHaveBeenCalled();
+    expect(inactiveAdmit).not.toHaveBeenCalled();
+
+    const blankSkip = vi.fn();
+    const blankAdmit = vi.fn(() => false);
+    const blank = await fixture({ onSkip: blankSkip }, { admitTrigger: blankAdmit });
+    await blank.scheduler.start();
+    const settle = () => Promise.allSettled([...(blank.scheduler as any).running.values()]);
+    blank.advance(30 * 60_000);
+    await blank.scheduler.tick();
+    await settle();
+    await writeFile(join(blank.workspace, "HEARTBEAT.md"), " \n");
+    blank.advance(30 * 60_000);
+    await blank.scheduler.tick();
+    await settle();
+
+    expect(blankSkip).toHaveBeenNthCalledWith(1, "blank");
+    expect(blankSkip).toHaveBeenNthCalledWith(2, "blank");
+    expect(blank.hooks.runHeartbeat).not.toHaveBeenCalled();
+    expect(blankAdmit).not.toHaveBeenCalled();
+  });
+
   it("records a heartbeat and a due task instead of running them when their source is set to record only", async () => {
     const admitTrigger = vi.fn(() => false);
     const f = await fixture({}, { admitTrigger }); await f.scheduler.start();

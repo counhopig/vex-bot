@@ -192,9 +192,12 @@ describe("startDaemon", () => {
     const id = await chat("hi");
     expect(prompt).toContain("Custom test skill");
     expect(prompt).not.toContain("Full secret body");
-    expect(prompt.indexOf("## USER.md")).toBeLessThan(prompt.indexOf("## Mood and rest hours"));
-    expect(prompt.indexOf("## Mood and rest hours")).toBeLessThan(prompt.indexOf("## MEMORY.md"));
+    expect(prompt.indexOf("## USER.md")).toBeLessThan(prompt.indexOf("## MEMORY.md"));
     expect(prompt.indexOf("## MEMORY.md")).toBeLessThan(prompt.indexOf("Custom test skill"));
+    expect(prompt.indexOf("Custom test skill")).toBeLessThan(prompt.indexOf("## Available tools"));
+    expect(prompt.indexOf("## Available tools")).toBeLessThan(prompt.indexOf("## Mood and rest hours"));
+    expect(prompt.indexOf("## Mood and rest hours")).toBeLessThan(prompt.indexOf("## Scheduled tasks"));
+    expect(prompt.indexOf("## Scheduled tasks")).toBeLessThan(prompt.indexOf("## Now"));
     const mood = JSON.parse(await readFile(join(paths.home, "state", "mood.json"), "utf8"));
     expect(mood.social).toBeCloseTo(35, 1);
     await writeFile(join(workspace, "skills", "custom", "SKILL.md"), "---\nname: custom\ndescription: Changed skill\n---\nBody\n");
@@ -202,6 +205,35 @@ describe("startDaemon", () => {
     client!.send({ type: "send", sessionId: id, text: "again" });
     await client!.waitFor(m => m.type === "event" && m.event.kind === "assistant_message" && m.event.text === "second reply");
     expect(prompt).toContain("Changed skill");
+  });
+
+  it("rebuilds interactive prompts with fresh time and schedule state", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-10-02T06:03:00Z"));
+      const prompts: string[] = [];
+      faux.setResponses([
+        (ctx) => { prompts.push(getCurrentSystemPrompt(ctx.messages)); return fauxAssistantMessage("first"); },
+        (ctx) => { prompts.push(getCurrentSystemPrompt(ctx.messages)); return fauxAssistantMessage("second"); },
+      ]);
+      daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
+      const id = await chat("first request");
+      expect(prompts[0]).toContain("## Scheduled tasks\nThis is the scheduler's live state.");
+      expect(prompts[0]).toContain("None.");
+
+      client!.send({ type: "save_schedule", name: "fresh schedule", prompt: "check freshness", target: "wechat", enabled: true, schedule: { every: "1h" } });
+      await client!.waitFor((message) => message.type === "schedule_saved" && message.ok);
+      vi.setSystemTime(new Date("2026-10-02T06:04:00Z"));
+      client!.send({ type: "send", sessionId: id, text: "second request" });
+      await client!.waitFor((message) => message.type === "event" && message.event.kind === "assistant_message" && message.event.text === "second");
+
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("fresh schedule (every 1h, to wechat)");
+      const now = (prompt: string) => prompt.match(/## Now\nTime: ([^\n]+)/)?.[1];
+      expect(now(prompts[0]!)).toBeDefined();
+      expect(now(prompts[1]!)).toBeDefined();
+      expect(now(prompts[1]!)).not.toBe(now(prompts[0]!));
+    } finally { vi.useRealTimers(); }
   });
 
   it("binds schedule to the calling web session and marks delivery without owner settlement", async () => {
@@ -223,6 +255,7 @@ describe("startDaemon", () => {
 
   it("runs a background task apart from the conversation, asks the owner for its approvals and reports back to the conversation", async () => {
     let workerPrompt = "";
+    let workerSystemPrompt = "";
     let workerTools: string[] = [];
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
@@ -231,6 +264,7 @@ describe("startDaemon", () => {
       const last = ctx.messages.at(-1);
       if (system.includes("background task the owner handed off")) {
         if (last?.role === "user") {
+          workerSystemPrompt = system;
           workerPrompt = typeof last.content === "string" ? last.content : "";
           workerTools = getCurrentTools(ctx.messages).map((t) => t.name);
           return fauxAssistantMessage(fauxToolCall("bash", { command: "echo hi" }), { stopReason: "toolUse" });
@@ -263,7 +297,9 @@ describe("startDaemon", () => {
     await client!.waitFor(m => m.type === "event" && m.event.kind === "assistant_message" && m.event.text === "relayed");
     expect(client!.messages.filter((m) => m.type === "tasks").at(-1)).toEqual({ type: "tasks", tasks: [] });
     expect(workerPrompt).toBe("research marker");
+    for (const section of ["## SOUL.md", "## USER.md", "## MEMORY.md", "## Skills", "## Scheduled tasks"]) expect(workerSystemPrompt).toContain(section);
     expect(workerTools).toContain("delegate");
+    expect(workerTools).toContain("schedule");
     expect(workerTools).not.toContain("background_task");
   });
 
@@ -282,11 +318,11 @@ describe("startDaemon", () => {
     const history = await transcript();
     expect(history).not.toContain("HEARTBEAT.md");
     expect(calls).toBe(1);
-    expect(heartbeatPrompt).toContain("## Available tools");
-    expect(heartbeatPrompt).toContain("## MEMORY.md");
-    expect(heartbeatPrompt).toContain("## Skills");
+    for (const section of ["## SOUL.md", "## USER.md", "## MEMORY.md", "## Skills", "## Scheduled tasks", "## Available tools"]) expect(heartbeatPrompt).toContain(section);
     expect(heartbeatTools).not.toContain("wiki_ingest");
     expect(heartbeatTools).toContain("heartbeat_report");
+    expect(heartbeatTools).toContain("delegate");
+    expect(heartbeatTools).toContain("schedule");
     const mood = JSON.parse(await readFile(join(paths.home, "state", "mood.json"), "utf8"));
     expect(mood.social).toBeCloseTo(50, 1);
   });
@@ -299,10 +335,12 @@ describe("startDaemon", () => {
     scope.finish("error", { error: "provider down" });
     await seeded.flush();
     let watchdogPrompt = "";
+    let watchdogSystemPrompt = "";
     let watchdogTools: string[] = [];
     faux.setResponses([
       (ctx) => {
         watchdogPrompt = lastUserText(ctx);
+        watchdogSystemPrompt = getCurrentSystemPrompt(ctx.messages);
         watchdogTools = getCurrentTools(ctx.messages).map((tool) => tool.name);
         return fauxAssistantMessage(fauxToolCall("watchdog_report", { notify: true, message: "早上的新闻任务失败了：模型服务不可用" }), { stopReason: "toolUse" });
       },
@@ -312,6 +350,9 @@ describe("startDaemon", () => {
     const transcript = () => readFile(join(paths.sessions, "wechat.jsonl"), "utf8").catch(() => "");
     await vi.waitFor(async () => expect(await transcript()).toContain("早上的新闻任务失败了"), { timeout: 10_000, interval: 50 });
     expect(watchdogPrompt).toContain("source scheduled task · error · error: provider down");
+    for (const section of ["SOUL.md", "USER.md", "MEMORY.md", "## Scheduled tasks"]) expect(watchdogSystemPrompt).not.toContain(section);
+    expect(watchdogSystemPrompt).toContain("## Workspace");
+    expect(watchdogSystemPrompt).toContain("## Available tools\nread, grep, find, memory_search, trace_query, watchdog_report");
     expect(watchdogTools.sort()).toEqual(["find", "grep", "memory_search", "read", "trace_query", "watchdog_report"]);
   });
 
@@ -374,12 +415,15 @@ describe("startDaemon", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 9, 11, 2, 59, 59));
     let calls = 0;
+    const log = createLogger();
+    const debug = vi.spyOn(log, "debug");
     faux.setResponses([() => { calls++; return fauxAssistantMessage("Unexpected consolidation"); }]);
-    daemon = await startDaemon({ paths, config: config({ memory: { consolidateAt: "03:00" } }), log: createLogger(), models: models() });
+    daemon = await startDaemon({ paths, config: config({ memory: { consolidateAt: "03:00" } }), log, models: models() });
     await vi.advanceTimersByTimeAsync(1_500);
     await daemon.stop(); daemon = undefined;
 
     expect(calls).toBe(0);
+    expect(debug).toHaveBeenCalledWith({ source: "consolidation", reason: "empty" }, "background check found no work");
     expect(await readFile(join(paths.traces, "index.jsonl"), "utf8")).toBe("");
     expect(await readdir(join(paths.sessions, "runs")).catch(() => [])).toEqual([]);
     vi.useRealTimers();
@@ -400,7 +444,11 @@ describe("startDaemon", () => {
     await vi.waitFor(() => expect(prompt).toContain("Window: memory consolidation"));
     expect(task).toContain("Distil what recurs or is clearly important");
     expect(task).toContain("Leave scheduled tasks out of both files");
-    expect(prompt).toContain("## Scheduled tasks\nThis is the scheduler's live state.");
+    expect(prompt).toContain("## USER.md");
+    expect(prompt).toContain("## MEMORY.md");
+    expect(prompt).not.toContain("runtime state supplied live in every prompt");
+    expect(prompt).not.toContain("SOUL.md");
+    expect(prompt).not.toContain("## Scheduled tasks");
     expect(tools).toEqual(expect.arrayContaining(["read", "write", "edit", "grep", "find", "memory_search"]));
     expect(tools).not.toContain("wiki_ingest");
     await daemon.stop(); daemon = undefined;

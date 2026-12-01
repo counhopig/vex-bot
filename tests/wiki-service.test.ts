@@ -36,8 +36,8 @@ function makeWiki(home: string, url: string, overrides: Partial<WikiOptions> = {
   });
 }
 
-async function seed(home: string, overrides: Partial<WikiOptions> = {}): Promise<{ wiki: Wiki; root: string }> {
-  const { remote, work } = makeRemote(join(dir, "seed"));
+async function seed(home: string, overrides: Partial<WikiOptions> = {}, seedDir = join(dir, "seed")): Promise<{ wiki: Wiki; root: string }> {
+  const { remote, work } = makeRemote(seedDir);
   commit(work, { "wiki/a.md": "v1" }, "2026-10-01T10:00:00+0000");
   const wiki = makeWiki(home, remote, overrides);
   return { wiki, root: join(home, "wiki", key(remote)) };
@@ -84,6 +84,39 @@ describe("Wiki service", () => {
     await expect.poll(async () => (await wiki.status()).bootstrap).toBe("pending");
     expect(await wiki.dueWork(now, true)).toBe("bootstrap");
     await wiki.close();
+  });
+
+  it("reports not-open, backoff and not-due checks without starting compiler runs", async () => {
+    const now = Date.parse("2026-10-17T00:00:00Z");
+    const onSkip = vi.fn();
+    const runAgent = vi.fn(async () => "unexpected compiler run");
+
+    const unopenedHome = join(dir, "unopened-home");
+    const { wiki: unopened } = await seed(unopenedHome, { now: () => now, onSkip, runAgent }, join(dir, "unopened-seed"));
+    expect(await unopened.dueWork(now, true)).toBeNull();
+    await unopened.init();
+    await unopened.close();
+    expect(onSkip).toHaveBeenNthCalledWith(1, "not-open");
+
+    const backoffHome = join(dir, "backoff-home");
+    const { wiki: backoff } = await seed(backoffHome, { now: () => now, onSkip, runAgent }, join(dir, "backoff-seed"));
+    await backoff.init();
+    mkdirSync(join(backoffHome, "state"), { recursive: true });
+    writeFileSync(join(backoffHome, "state", "wiki.json"), JSON.stringify({ ...emptyState(), nextAttemptAt: now + 1000 }));
+    expect(await backoff.dueWork(now, true)).toBeNull();
+    await backoff.close();
+    expect(onSkip).toHaveBeenNthCalledWith(2, "backoff");
+
+    const deferredHome = join(dir, "deferred-home");
+    const { wiki: deferred } = await seed(deferredHome, { now: () => now, onSkip, runAgent }, join(dir, "deferred-seed"));
+    await deferred.init();
+    mkdirSync(join(deferredHome, "state"), { recursive: true });
+    writeFileSync(join(deferredHome, "state", "wiki.json"), JSON.stringify({ ...emptyState(), bootstrapDeferred: true }));
+    expect(await deferred.dueWork(now, false)).toBeNull();
+    await deferred.close();
+
+    expect(onSkip).toHaveBeenNthCalledWith(3, "not-due");
+    expect(runAgent).not.toHaveBeenCalled();
   });
 
   it("init creates the wiki and raw subtrees", async () => {
@@ -704,16 +737,19 @@ describe("Wiki service", () => {
   it("approveBootstrap publishes the preview and marks bootstrap done", async () => {
     const home = join(dir, "home");
     const notices: string[] = [];
+    const onSkip = vi.fn();
+    const runAgent = vi.fn(async (_prompt: string, context: Parameters<WikiOptions["runAgent"]>[1]) => {
+      const abs = join(context.repo.root, "wiki/a.md");
+      await context.marker.recordIntent("wiki/a.md", await fingerprint(abs));
+      writeFileSync(abs, "v2");
+      await context.marker.recordAfter("wiki/a.md", await fingerprint(abs));
+      return "ok";
+    });
     const { wiki, root } = await seed(home, {
       notifyEnabled: true,
       notify: async (text) => { notices.push(text); },
-      runAgent: async (_prompt, context) => {
-        const abs = join(context.repo.root, "wiki/a.md");
-        await context.marker.recordIntent("wiki/a.md", await fingerprint(abs));
-        writeFileSync(abs, "v2");
-        await context.marker.recordAfter("wiki/a.md", await fingerprint(abs));
-        return "ok";
-      },
+      onSkip,
+      runAgent,
     });
     commit(join(dir, "seed", "work"), { "notes/note.md": "n1" }, "2026-10-02T10:00:00+0000");
     await wiki.init();
@@ -725,6 +761,9 @@ describe("Wiki service", () => {
     expect(notices).toEqual([previewNotice(preview!)]);
     expect(notices[0]).toContain("wiki/a.md");
     expect(notices[0]).toContain("approve the Wiki preview");
+    expect(await wiki.dueWork(Date.now(), true)).toBeNull();
+    expect(onSkip).toHaveBeenCalledWith("no-work");
+    expect(runAgent).toHaveBeenCalledTimes(1);
     const remoteUrl = git(root, ["remote", "get-url", "origin"]).trim();
     const reopened = makeWiki(home, remoteUrl);
     await reopened.init();

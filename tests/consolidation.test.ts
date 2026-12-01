@@ -11,7 +11,7 @@ const DATES = ["2026-10-11", "2026-10-10", "2026-10-09", "2026-10-08", "2026-10-
 const EXPECTED_PROMPT = [
   `Read the daily notes of the last seven days (${DATES.map((date) => `memory/${date}.md`).join(", ")}; skip files that do not exist), plus MEMORY.md and USER.md.`,
   "Distil what recurs or is clearly important into MEMORY.md and USER.md, merge duplicate entries, remove stale ones, and keep MEMORY.md under 100 lines.",
-  "Leave scheduled tasks out of both files and remove any entries about them: the scheduler's live list is supplied separately.",
+  "Leave scheduled tasks out of both files and remove any entries about them: the scheduler owns that runtime state.",
   "Edit only files inside the workspace and send no message to the owner.",
 ].join("\n");
 
@@ -37,14 +37,20 @@ async function writeNote(date: string, content: string): Promise<string> {
   return path;
 }
 
-function fixture(run = vi.fn(async () => "done")) {
-  return { run, consolidation: createConsolidation({ workspace, statePath, run }) };
+function fixture(run = vi.fn(async () => "done"), onSkip?: (reason: string) => void) {
+  return { run, consolidation: createConsolidation({ workspace, statePath, run, ...(onSkip ? { onSkip } : {}) }) };
 }
 
 describe("memory consolidation admission", () => {
-  it("returns no work when there are no daily notes", async () => {
-    const { consolidation } = fixture();
+  it("reports an empty window without starting a run", async () => {
+    const run = vi.fn(async () => "done");
+    const onSkip = vi.fn();
+    const { consolidation } = fixture(run, onSkip);
+
     await expect(consolidation.due(NOW)).resolves.toBeNull();
+
+    expect(onSkip).toHaveBeenCalledWith("empty");
+    expect(run).not.toHaveBeenCalled();
   });
 
   it("admits nonblank notes with all seven prompt dates and exact content hashes", async () => {
@@ -60,15 +66,19 @@ describe("memory consolidation admission", () => {
     });
   });
 
-  it("skips an unchanged later window and ignores mtime-only changes", async () => {
+  it("reports an unchanged later window without another run and ignores mtime-only changes", async () => {
     const path = await writeNote("2026-10-10", "remember this\n");
-    const { consolidation } = fixture();
+    const onSkip = vi.fn();
+    const { consolidation, run } = fixture(vi.fn(async () => "done"), onSkip);
     const work = await consolidation.due(NOW);
     expect(work).not.toBeNull();
     await consolidation.run(work!, new AbortController().signal);
 
     await utimes(path, new Date(NOW + DAY), new Date(NOW + DAY));
     await expect(consolidation.due(NOW + DAY)).resolves.toBeNull();
+
+    expect(onSkip).toHaveBeenCalledWith("unchanged");
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   it("admits edited content with its new hash", async () => {

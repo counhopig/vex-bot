@@ -28,7 +28,7 @@ function promptFor(dates: string[]): string {
   return [
     `Read the daily notes of the last seven days (${dates.map((date) => `memory/${date}.md`).join(", ")}; skip files that do not exist), plus MEMORY.md and USER.md.`,
     "Distil what recurs or is clearly important into MEMORY.md and USER.md, merge duplicate entries, remove stale ones, and keep MEMORY.md under 100 lines.",
-    "Leave scheduled tasks out of both files and remove any entries about them: the scheduler's live list is supplied separately.",
+    "Leave scheduled tasks out of both files and remove any entries about them: the scheduler owns that runtime state.",
     "Edit only files inside the workspace and send no message to the owner.",
   ].join("\n");
 }
@@ -61,6 +61,7 @@ export function createConsolidation(options: {
   workspace: string;
   statePath: string;
   run: (prompt: string, signal: AbortSignal) => Promise<unknown>;
+  onSkip?: (reason: string) => void;
 }): {
   due(now: number): Promise<ConsolidationWork | null>;
   run(work: ConsolidationWork, signal: AbortSignal): Promise<void>;
@@ -80,9 +81,9 @@ export function createConsolidation(options: {
         }
         if (content.trim()) notes[name] = createHash("sha256").update(content, "utf8").digest("hex");
       }
-      if (Object.keys(notes).length === 0) return null;
+      if (Object.keys(notes).length === 0) { options.onSkip?.("empty"); return null; }
       const cursor = await readCursor(options.statePath);
-      if (!Object.entries(notes).some(([name, hash]) => cursor[name] !== hash)) return null;
+      if (!Object.entries(notes).some(([name, hash]) => cursor[name] !== hash)) { options.onSkip?.("unchanged"); return null; }
       return { prompt: promptFor(dates), notes };
     },
     async run(work, signal) {
