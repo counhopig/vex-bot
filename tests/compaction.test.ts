@@ -581,6 +581,75 @@ describe("context compaction", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("stops multi-batch recovery while the first saved checkpoint cannot be projected", async () => {
+    const faux = createFaux();
+    const history = Array.from({ length: 512 }, (_, index) => [user(`old ${index}`), fauxAssistantMessage("reply")]).flat();
+    await writeFile(join(dir, "memory"), "not a directory");
+    const saved: CompactionRecord[] = [];
+    const onError = vi.fn();
+    let calls = 0;
+    const complete = vi.fn(async () => digest(`prefix summary ${++calls}`, `batch memory ${calls}`));
+    const model = { ...faux.getModel(), contextWindow: 50_000, maxTokens: 512 };
+    const cursor = new TranscriptCursor();
+    cursor.advance(1024);
+    const compactor = new ContextCompactor({
+      model, backgroundModel: model, workspace: dir, getApiKey: () => undefined, complete, onError,
+      save: async (record) => { saved.push(record); }, loadHistory: async function* () { yield* history; }, cursor,
+      now: () => new Date(2026, 9, 8, 12),
+    });
+
+    await compactor.transform([user("current")]);
+    expect(saved.map((record) => record.through)).toEqual([512]);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(compactor.hasUnsummarizedPrefix).toBe(true);
+
+    await rm(join(dir, "memory"));
+    await compactor.transform([user("current")]);
+    expect(saved.map((record) => record.through)).toEqual([512, 1024]);
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalledOnce();
+    const note = await readFile(join(dir, "memory", "2026-10-08.md"), "utf8");
+    for (const [index, record] of saved.entries()) {
+      expect(note.match(new RegExp(`vex-compaction:${record.id}`, "g"))).toHaveLength(1);
+      expect(note.match(new RegExp(`batch memory ${index + 1}`, "g"))).toHaveLength(1);
+    }
+  });
+
+  it("does not create a newer checkpoint while restored memory projection is blocked", async () => {
+    const faux = createFaux();
+    await writeFile(join(dir, "memory"), "not a directory");
+    const restored: CompactionRecord = {
+      kind: "compaction", through: 2, summary: "restored summary", timestamp: new Date(2026, 9, 8, 12).getTime(),
+      id: "019a48f5-e56c-4ac1-9e4b-c8f964b138d2", memory: "restored memory",
+    };
+    const messages = [user("old"), fauxAssistantMessage("old reply"), user("新事实".repeat(300)), fauxAssistantMessage("新回复"), user("最新")];
+    const saved: CompactionRecord[] = [];
+    const complete = vi.fn(async () => digest("new summary", "new memory"));
+    const onError = vi.fn();
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir,
+      getApiKey: () => undefined, keepTurns: 1, threshold: 0.1, complete, onError,
+      save: async (record) => { saved.push(record); }, now: () => new Date(2026, 9, 8, 12),
+    }, restored);
+
+    const projected = await compactor.transform(messages);
+    expect(JSON.stringify(projected)).toContain("restored summary");
+    expect(complete).not.toHaveBeenCalled();
+    expect(saved).toEqual([]);
+    expect(onError).toHaveBeenCalledOnce();
+
+    await rm(join(dir, "memory"));
+    await compactor.transform(messages);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(saved).toHaveLength(1);
+    expect(onError).toHaveBeenCalledOnce();
+    const note = await readFile(join(dir, "memory", "2026-10-08.md"), "utf8");
+    expect(note.match(/restored memory/g)).toHaveLength(1);
+    expect(note.match(/new memory/g)).toHaveLength(1);
+    expect(note).toContain(`<!-- vex-compaction:${saved[0]?.id} -->`);
+  });
+
   it("keeps a saved summary after projection failure and retries locally without throttling later digests", async () => {
     const faux = createFaux();
     await writeFile(join(dir, "memory"), "not a directory");

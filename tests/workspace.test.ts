@@ -1,12 +1,23 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WORKSPACE_TEMPLATES } from "../src/workspace/templates.js";
 import * as workspace from "../src/workspace/workspace.js";
 import { appendWorkspaceFile, ensureWorkspace, listDailyNotes, readWorkspaceFile, residentLimitWarning, saveWorkspaceFile, WorkspaceConflictError } from "../src/workspace/workspace.js";
 import { writeFileAtomic } from "../src/store/atomic.js";
 import { withFileLock } from "../src/store/fileLock.js";
 import { makeTmpDir, removeTmpDir } from "./helpers/tmp.js";
+
+const atomicFailure = vi.hoisted(() => ({ enabled: false }));
+vi.mock("../src/store/atomic.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/store/atomic.js")>();
+  return {
+    ...actual,
+    writeFileAtomic: vi.fn((...args: Parameters<typeof actual.writeFileAtomic>) => atomicFailure.enabled
+      ? Promise.reject(new Error("injected write failure"))
+      : actual.writeFileAtomic(...args)),
+  };
+});
 
 let dir: string;
 beforeEach(async () => { dir = await makeTmpDir(); });
@@ -89,6 +100,27 @@ describe("appendWorkspaceFileOnce", () => {
 
     await workspace.appendWorkspaceFileOnce(note, "<!-- vex-compaction:checkpoint-2 -->", "second fact");
     expect(await readFile(note, "utf8")).toBe(`${marker}\nremembered fact\n\n<!-- vex-compaction:checkpoint-2 -->\nsecond fact\n`);
+  });
+
+  it("leaves the original intact after a write failure and retries one complete entry", async () => {
+    const note = join(dir, "memory", "2026-10-11.md");
+    await mkdir(join(dir, "memory"), { recursive: true });
+    await writeFile(note, "existing\n");
+    const marker = "<!-- vex-compaction:atomic-checkpoint -->";
+    const atomic = vi.mocked(writeFileAtomic);
+    atomic.mockClear();
+    atomicFailure.enabled = true;
+    try {
+      await expect(workspace.appendWorkspaceFileOnce(note, marker, "complete memory")).rejects.toThrow("injected write failure");
+      expect(await readFile(note, "utf8")).toBe("existing\n");
+    } finally {
+      atomicFailure.enabled = false;
+    }
+
+    await workspace.appendWorkspaceFileOnce(note, marker, "complete memory");
+    await workspace.appendWorkspaceFileOnce(note, marker, "duplicate memory");
+    expect(await readFile(note, "utf8")).toBe(`existing\n\n${marker}\ncomplete memory\n`);
+    expect(atomic).toHaveBeenCalledTimes(2);
   });
 
   it("uses the same per-file lock as a read-modify-write", async () => {

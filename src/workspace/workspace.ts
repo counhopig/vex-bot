@@ -64,7 +64,8 @@ export async function appendWorkspaceFileOnce(path: string, marker: string, text
     }
     if (current.includes(marker)) return;
     const separator = current ? `${current.endsWith("\n") ? "" : "\n"}\n` : "";
-    await appendFile(target, `${separator}${marker.trim()}\n${text.trim()}\n`, "utf8");
+    const entry = `${marker.trim()}\n${text.trim()}\n`;
+    await writeFileAtomic(target, `${current}${separator}${entry}`, current === "" ? 0o644 : undefined);
   });
 }
 

@@ -147,11 +147,12 @@ export class ContextCompactor {
   }
 
   async transform(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> {
-    await this.projectMemory(this.record);
-    await this.recoverUnsummarizedPrefix(signal);
+    const currentProjectionReady = await this.projectMemory(this.record);
+    const recoveryProjectionReady = currentProjectionReady ? await this.recoverUnsummarizedPrefix(signal) : false;
     const system = messages.filter((m) => m.role === "system");
     const history = messages.filter((m) => m.role !== "system");
     const projected = this.project(system, history);
+    if (!currentProjectionReady || !recoveryProjectionReady) return this.fit(projected, this.hardBudget(), history.length);
     if (signal?.aborted) return projected;
     const previous = Math.max(0, this.cursor.relative(this.frontier));
     const through = this.cutIndex(history, previous);
@@ -171,11 +172,12 @@ export class ContextCompactor {
   }
 
   /** Rescues and summarizes the disk-only prefix; a failure throttles the next attempt. */
-  private async recoverUnsummarizedPrefix(signal?: AbortSignal): Promise<void> {
-    if (!this.opts.loadHistory || !this.hasUnsummarizedPrefix || this.failedRecently(signal)) return;
-    try { await this.recoverPrefix(signal); }
+  private async recoverUnsummarizedPrefix(signal?: AbortSignal): Promise<boolean> {
+    if (!this.opts.loadHistory || !this.hasUnsummarizedPrefix || this.failedRecently(signal)) return true;
+    try { return await this.recoverPrefix(signal); }
     catch (err) {
       if (!signal?.aborted) { this.failure = { signal, at: this.clock() }; this.opts.onError?.(err); }
+      return true;
     }
   }
 
@@ -229,12 +231,12 @@ export class ContextCompactor {
     return this.project(system, history);
   }
 
-  private async recoverPrefix(signal?: AbortSignal): Promise<void> {
+  private async recoverPrefix(signal?: AbortSignal): Promise<boolean> {
     let index = 0;
     let batch: AgentMessage[] = [];
     let bytes = 0;
-    const flush = async (through = index) => {
-      if (!batch.length) return;
+    const flush = async (through = index): Promise<boolean> => {
+      if (!batch.length) return true;
       signal?.throwIfAborted();
       const digested = await this.digest(renderMessages(batch, RESULT_LIMIT), this.record?.summary, signal);
       const record: CompactionRecord = {
@@ -244,21 +246,23 @@ export class ContextCompactor {
       signal?.throwIfAborted();
       await this.opts.save(record);
       this.record = record;
-      await this.projectMemory(record);
+      if (!await this.projectMemory(record)) return false;
       batch = [];
       bytes = 0;
+      return true;
     };
     for await (const message of this.opts.loadHistory!()) {
       signal?.throwIfAborted();
       if (index >= this.cursor.offset) break;
       const position = index++;
       if (position < this.frontier) continue;
-      if (startsContextSegment(message, batch.at(-1)) && (batch.length >= MAX_CONTEXT_MESSAGES || bytes >= MAX_CONTEXT_BYTES)) await flush(position);
+      if (startsContextSegment(message, batch.at(-1)) && (batch.length >= MAX_CONTEXT_MESSAGES || bytes >= MAX_CONTEXT_BYTES) && !await flush(position)) return false;
       batch.push(message);
       bytes += Buffer.byteLength(JSON.stringify(message), "utf8");
     }
-    await flush();
+    if (!await flush()) return false;
     this.failure = undefined;
+    return true;
   }
 
   // Drops the oldest retained messages, always cutting at a user turn so tool call/result pairs stay intact.
@@ -341,14 +345,16 @@ export class ContextCompactor {
   }
 
   /** Local, idempotent projection; a note failure never invalidates the durable checkpoint. */
-  private async projectMemory(record: CompactionRecord | undefined): Promise<void> {
-    if (!record?.id || !record.memory?.trim()) return;
+  private async projectMemory(record: CompactionRecord | undefined): Promise<boolean> {
+    if (!record?.id || !record.memory?.trim()) return true;
     try {
       const date = new Date(record.timestamp);
       const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
       await appendWorkspaceFileOnce(join(this.opts.workspace, "memory", `${day}.md`), `<!-- vex-compaction:${record.id} -->`, record.memory);
+      return true;
     } catch (err) {
       this.opts.onError?.(err);
+      return false;
     }
   }
 }
