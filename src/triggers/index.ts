@@ -34,6 +34,7 @@ export const BUILTIN_TRIGGER_SOURCES: readonly TriggerSource[] = [
   { name: "scheduled task", defaultMode: "act" },
   { name: "missed scheduled task", defaultMode: "act" },
   { name: "heartbeat", defaultMode: "act" },
+  { name: "consolidation", defaultMode: "act" },
   { name: "proactive chat", defaultMode: "act" },
   { name: "wiki", defaultMode: "act" },
   { name: "watchdog", defaultMode: "act" },

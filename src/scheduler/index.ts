@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Cron } from "croner";
 import { writeFileAtomic } from "../store/atomic.js";
 import type { TriggerRequest } from "../triggers/index.js";
+import type { ConsolidationWork } from "../workspace/consolidation.js";
 import { WECHAT_SESSION_KEY } from "../core/sessionKey.js";
 
 export type ScheduleRule = { cron: string } | { every: string } | { once: string };
@@ -13,7 +14,9 @@ export interface SchedulerHooks {
   /** Resolves after the delivered turn has completed, including any steering. */
   deliver(target: string, prompt: string, kind: "scheduled" | "missed", signal: AbortSignal): Promise<void>;
   targetExists(target: string): boolean | Promise<boolean>;
-  runTemporary(prompt: string, kind: "consolidation", signal: AbortSignal): Promise<string>;
+  /** Changed daily-note material due for consolidation, or null when there is nothing new. */
+  consolidationWork(now: number): Promise<ConsolidationWork | null>;
+  runConsolidation(work: ConsolidationWork, signal: AbortSignal): Promise<void>;
   /** Runs a heartbeat check; resolves to the message for the owner, or null when there is nothing to tell. */
   runHeartbeat(prompt: string, signal: AbortSignal): Promise<string | null>;
   /** Sends to WeChat and appends an assistant message to its permanent history. */
@@ -292,15 +295,10 @@ export class Scheduler {
     if (!this.stopped && message) await this.options.hooks.deliverHeartbeat(message, this.abort.signal);
   }
   private async consolidate(now: number): Promise<void> {
-    const dates: string[] = [];
-    for (let i = 0; i < 7; i++) { const date = new Date(now); date.setDate(date.getDate() - i); dates.push(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`); }
-    const prompt = [
-      `Read the daily notes of the last seven days (${dates.map(date => `memory/${date}.md`).join(", ")}; skip files that do not exist), plus MEMORY.md and USER.md.`,
-      "Distil what recurs or is clearly important into MEMORY.md and USER.md, merge duplicate entries, remove stale ones, and keep MEMORY.md under 100 lines.",
-      "Leave scheduled tasks out of both files and remove any entries about them: the scheduler's live list is supplied separately.",
-      "Edit only files inside the workspace and send no message to the owner.",
-    ].join("\n");
-    await this.options.hooks.runTemporary(prompt, "consolidation", this.abort.signal);
+    const work = await this.options.hooks.consolidationWork(now);
+    if (!work || this.stopped) return;
+    if (!this.admit({ source: "consolidation", title: "Daily memory consolidation", text: work.prompt })) return;
+    await this.options.hooks.runConsolidation(work, this.abort.signal);
   }
   async close(): Promise<void> { this.stopped = true; if (this.timer) clearTimeout(this.timer); this.abort.abort(); await this.mutations; await Promise.allSettled([...this.running.values()]); }
 }

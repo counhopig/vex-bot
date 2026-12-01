@@ -320,6 +320,7 @@ describe("web app", () => {
     get("file-tabs").children[2]!.dispatch("click");
     expect(sent().slice(-2)).toEqual([{ type: "get_file", name: "MEMORY.md" }, { type: "list_notes" }]);
     expect(textOf(get("file-editors"))).toContain("Daily notes");
+    expect(textOf(get("file-editors"))).toContain("unchanged material is skipped");
     runInContext('handle({ type: "notes", names: [] })', context);
     expect(textOf(get("file-editors"))).toContain("No daily notes yet.");
     runInContext('handle({ type: "notes", names: ["memory/2026-10-05.md", "memory/2026-10-04.md"] })', context);

@@ -370,10 +370,27 @@ describe("startDaemon", () => {
     expect(client.messages.filter((message) => message.type === "approvals" && message.pending.length > 0)).toEqual([]);
   });
 
-  it("builds the consolidation profile prompt and workspace-only toolset in the assembled daemon", async () => {
+  it("creates no session, trace or model call for a quiet consolidation deadline", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 9, 11, 2, 59, 59));
+    let calls = 0;
+    faux.setResponses([() => { calls++; return fauxAssistantMessage("Unexpected consolidation"); }]);
+    daemon = await startDaemon({ paths, config: config({ memory: { consolidateAt: "03:00" } }), log: createLogger(), models: models() });
+    await vi.advanceTimersByTimeAsync(1_500);
+    await daemon.stop(); daemon = undefined;
+
+    expect(calls).toBe(0);
+    expect(await readFile(join(paths.traces, "index.jsonl"), "utf8")).toBe("");
+    expect(await readdir(join(paths.sessions, "runs")).catch(() => [])).toEqual([]);
+    vi.useRealTimers();
+  });
+
+  it("builds the consolidation profile prompt and workspace-only toolset for a real note", async () => {
     vi.useFakeTimers();
     // Consolidation fires at 03:00 local time, so the clock must be local too.
     vi.setSystemTime(new Date(2026, 9, 11, 2, 59, 59));
+    await mkdir(join(dir, "workspace", "memory"), { recursive: true });
+    await writeFile(join(dir, "workspace", "memory", "2026-10-11.md"), "new material\n", "utf8");
     let prompt = "";
     let tools: string[] = [];
     let task = "";

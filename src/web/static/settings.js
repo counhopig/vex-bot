@@ -97,7 +97,7 @@ const FILE_PAGES = [
   { id: "memory", label: "Memory", notes: true, files: [{ name: "MEMORY.md", title: "Long-term memory", hint: "Distilled long-term facts and decisions, kept under 100 lines. Takes effect from the next message." }] },
   { id: "heartbeat", label: "Heartbeat", files: [{ name: "HEARTBEAT.md", hint: "Checked at every heartbeat; write any instructions for the heartbeat here too. Leave it empty to skip the checks." }] },
 ];
-const NOTES_HINT = "What Vex noted during conversations, one file per day. Every night the memory consolidation distils them into long-term memory.";
+const NOTES_HINT = "What Vex noted during conversations, one file per day. Every night the memory consolidation distils new or changed material into long-term memory; unchanged material is skipped.";
 const YAML_HINT = "The full config.yaml. Change settings the forms do not cover (tool policy, MCP servers, the web token and so on) here; saving applies them automatically.";
 
 export const isFormTab = (id) => !!SETTINGS_TABS.find((tab) => tab.id === id)?.sections;

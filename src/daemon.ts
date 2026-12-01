@@ -25,6 +25,7 @@ import { maxUserPromptBytes } from "./context/budget.js";
 import { createCoreTools } from "./tools/registry.js";
 import { prepareSandbox } from "./tools/sandbox.js";
 import { ensureWorkspace, listDailyNotes, readWorkspaceFile, residentLimitWarning, saveWorkspaceFile } from "./workspace/workspace.js";
+import { createConsolidation } from "./workspace/consolidation.js";
 import { Vault } from "./vault/notes.js";
 import { createVaultTools } from "./vault/tools.js";
 import { Wiki, type WikiRunContext } from "./vault/wiki/service.js";
@@ -222,6 +223,21 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       deliver: async (text, signal) => { signal.throwIfAborted(); log.info({ chars: text.length }, "watchdog reported to the owner"); await ownerDelivery.inject(text, signal); },
       admit: (request) => triggers.admit(request),
     });
+    const consolidation = createConsolidation({
+      workspace: config.workspace,
+      statePath: join(paths.home, "state", "consolidation.json"),
+      run: async (text, signal) => {
+        signal.throwIfAborted();
+        const startedAt = Date.now();
+        log.info({ kind: "consolidation" }, "background run started");
+        const reply = await runTemporary("consolidation", text, signal, (session) => {
+          if (!session.successfulReply) throw new Error("The background task did not finish");
+          return session.successfulReply;
+        });
+        log.info({ kind: "consolidation", ms: Date.now() - startedAt, chars: reply.length }, "background run finished");
+        return reply;
+      },
+    });
     scheduler = new Scheduler({ dataDir: paths.home, workspace: config.workspace,
       heartbeat: { every: config.heartbeat?.every ?? SCHEDULER_DEFAULTS.heartbeatEvery, activeHours: config.heartbeat?.activeHours ?? SCHEDULER_DEFAULTS.activeHours },
       memory: { consolidateAt: config.memory?.consolidateAt ?? SCHEDULER_DEFAULTS.consolidateAt },
@@ -237,17 +253,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
           signal.throwIfAborted();
           await (await sessions.get(scheduleTargetKey(target))).runToIdle(text, kind === "missed" ? "missed scheduled task" : "scheduled task", signal);
         },
-        runTemporary: async (text, kind, signal) => {
-          signal.throwIfAborted();
-          const startedAt = Date.now();
-          log.info({ kind }, "background run started");
-          const reply = await runTemporary(kind, text, signal, (session) => {
-            if (!session.successfulReply) throw new Error("The background task did not finish");
-            return session.successfulReply;
-          });
-          log.info({ kind, ms: Date.now() - startedAt, chars: reply.length }, "background run finished");
-          return reply;
-        },
+        consolidationWork: (now) => consolidation.due(now),
+        runConsolidation: (work, signal) => consolidation.run(work, signal),
         runHeartbeat: async (prompt, signal) => {
           log.info({ kind: "heartbeat" }, "background run started");
           const message = await runHeartbeat(prompt, signal);

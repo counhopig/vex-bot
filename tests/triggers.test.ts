@@ -83,6 +83,17 @@ describe("trigger log", () => {
     expect(overruled.modeOf("inbox")).toBe("record");
   });
 
+  it("records consolidation only when its built-in source is set to record only", async () => {
+    const request: TriggerRequest = { source: "consolidation", title: "Daily memory consolidation", text: "Consolidate changed notes" };
+    const active = await open();
+    expect(active.modeOf("consolidation")).toBe("act");
+    expect(active.admit(request)).toBe(true);
+
+    const recorded = await open({ recordOnly: ["consolidation"], now: () => 1000 });
+    expect(recorded.admit(request)).toBe(false);
+    expect(recorded.list()).toMatchObject([{ source: "consolidation", title: "Daily memory consolidation", text: "Consolidate changed notes" }]);
+  });
+
   it("refuses a source it does not know", async () => {
     const log = await open({ recordOnly: ["heartbeat"] });
     expect(() => log.admit({ source: "proactive chats", title: "t", text: "x" })).toThrow('Unknown trigger source "proactive chats"');
