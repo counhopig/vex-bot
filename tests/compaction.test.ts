@@ -1,13 +1,15 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, type AssistantMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall, type AssistantMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ContextCompactor, estimateTokens, renderMessages, type CompactionRecord } from "../src/context/compaction.js";
+import { ContextCompactor, estimateTokens, isCompactionRecord, renderMessages, type CompactionRecord } from "../src/context/compaction.js";
 import { TranscriptCursor } from "../src/context/cursor.js";
 import { Session } from "../src/core/session.js";
+import type { CompleteFn } from "../src/providers/models.js";
 import { appendJsonl, readJsonl } from "../src/store/jsonl.js";
 import { TraceStore } from "../src/trace/store.js";
+import { listDailyNotes } from "../src/workspace/workspace.js";
 import { createFaux, fauxStreamFn } from "./helpers/faux.js";
 import { makeTmpDir, removeTmpDir } from "./helpers/tmp.js";
 
@@ -15,6 +17,9 @@ let dir: string;
 beforeEach(async () => { dir = await makeTmpDir(); });
 afterEach(async () => { await removeTmpDir(dir); });
 const user = (content: string, timestamp = 1) => ({ role: "user" as const, content, timestamp });
+const digest = (summary: string, memory = "") => fauxAssistantMessage(JSON.stringify({ summary, memory }));
+const isDigestRequest = (context: { systemPrompt?: string }): boolean => !!context.systemPrompt?.includes("strict JSON");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 describe("context compaction", () => {
   it("recovers a legacy disk prefix in bounded batches and restores absolute checkpoints", async () => {
@@ -22,9 +27,7 @@ describe("context compaction", () => {
     const history = Array.from({ length: 300 }, (_, index) => [user(`legacy question ${index}`), fauxAssistantMessage(`legacy answer ${index}`)]).flat();
     await writeFile(path, history.map((message) => JSON.stringify(message)).join("\n") + "\n");
     const faux = createFaux();
-    const rescue = createFaux();
-    rescue.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("No additional memory.")));
-    const complete = vi.fn(async () => fauxAssistantMessage("Legacy summary including question zero."));
+    const complete = vi.fn(async () => digest("Legacy summary including question zero."));
     faux.setResponses([
       (context) => {
         expect(JSON.stringify(context.messages)).toContain("Legacy summary including question zero.");
@@ -32,11 +35,15 @@ describe("context compaction", () => {
         expect(JSON.stringify(context.messages)).toContain("legacy question 299");
         return fauxAssistantMessage("current answer");
       },
-      (context) => { expect(JSON.stringify(context.messages)).toContain("Legacy summary including question zero."); return fauxAssistantMessage("restored answer"); },
+      (context) => {
+        expect(JSON.stringify(context.messages)).toContain("Legacy summary including question zero.");
+        return fauxAssistantMessage("restored answer");
+      },
     ]);
     const model = { ...faux.getModel(), contextWindow: 20_000, maxTokens: 512 };
-    const opts = { key: "wechat", transcriptPath: path, model, tools: [], getApiKey: () => undefined, buildSystemPrompt: async () => "SYSTEM", emit: () => {},
-      streamFn: ((m, context, options) => getCurrentSystemPrompt(context.messages).includes("silently rescuing") ? fauxStreamFn(rescue)(m, context, options) : fauxStreamFn(faux)(m, context, options)) satisfies import("@earendil-works/pi-agent-core").StreamFn,
+    const opts = {
+      key: "wechat", transcriptPath: path, model, tools: [], getApiKey: () => undefined,
+      buildSystemPrompt: async () => "SYSTEM", emit: () => {}, streamFn: fauxStreamFn(faux),
       compaction: { backgroundModel: model, complete, workspace: dir },
     };
     const session = await Session.open(opts);
@@ -47,6 +54,7 @@ describe("context compaction", () => {
     const records = await readJsonl<unknown>(path);
     const checkpoints = records.filter((record): record is CompactionRecord => Boolean(record && typeof record === "object" && (record as CompactionRecord).kind === "compaction"));
     expect(checkpoints.map((record) => record.through)).toEqual([88, 596]);
+    expect(checkpoints.every((record) => record.id && UUID.test(record.id) && record.memory === "")).toBe(true);
     expect((session as unknown as { agent: { state: { messages: unknown[] } } }).agent.state.messages.length).toBe(6);
     await session.dispose();
     const restored = await Session.open(opts);
@@ -58,13 +66,13 @@ describe("context compaction", () => {
     await restored.dispose();
   });
 
-  it("records direct summary usage in both the run trace and provider usage transcript", async () => {
+  it("records every leaf and merge usage in the run trace and provider usage transcript", async () => {
     const path = join(dir, "traced-summary.jsonl");
-    await appendJsonl(path, user("older request ".repeat(100)));
+    await appendJsonl(path, user("older request ".repeat(600)));
     await appendJsonl(path, fauxAssistantMessage("older reply"));
     const store = new TraceStore({ dir: join(dir, "traces") });
     await store.open();
-    const summaryUsage: AssistantMessage["usage"] = {
+    const completionUsage: AssistantMessage["usage"] = {
       input: 11, output: 5, cacheRead: 3, cacheWrite: 2, totalTokens: 21,
       cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
     };
@@ -72,7 +80,9 @@ describe("context compaction", () => {
       input: 7, output: 3, cacheRead: 2, cacheWrite: 1, totalTokens: 13,
       cost: { input: 4, output: 3, cacheRead: 2, cacheWrite: 1, total: 10 },
     };
-    const complete = vi.fn(async () => ({ ...fauxAssistantMessage("compact summary"), usage: summaryUsage }));
+    const complete = vi.fn(async (_model, context) => ({
+      ...(isDigestRequest(context) ? digest("compact summary") : fauxAssistantMessage("compact summary")), usage: completionUsage,
+    }));
     const streamFn = (async () => {
       const message = { ...fauxAssistantMessage("visible reply"), usage: mainUsage };
       const stream = createAssistantMessageEventStream();
@@ -80,11 +90,12 @@ describe("context compaction", () => {
       stream.end(message);
       return stream;
     }) satisfies import("@earendil-works/pi-agent-core").StreamFn;
-    const model = { ...createFaux().getModel(), contextWindow: 1000, maxTokens: 100 };
+    const model = { ...createFaux().getModel(), contextWindow: 2000, maxTokens: 100 };
+    const backgroundModel = { ...model, contextWindow: 400, maxTokens: 40 };
     const session = await Session.open({
       key: "web:compaction", transcriptPath: path, model, tools: [], streamFn, getApiKey: () => undefined,
       buildSystemPrompt: async () => "SYSTEM", emit: () => {}, trace: store.scope("web:compaction"),
-      compaction: { backgroundModel: model, complete, workspace: dir, keepTurns: 1, threshold: 0.1 },
+      compaction: { backgroundModel, complete, workspace: dir, keepTurns: 1, threshold: 0.1 },
     });
 
     session.send("current request");
@@ -92,30 +103,41 @@ describe("context compaction", () => {
     await session.dispose();
     await store.flush();
 
-    expect(complete).toHaveBeenCalledOnce();
-    const summary = (await store.list()).runs[0]!;
-    const events = await store.read(summary.id);
-    const directEnd = events.find((event) => event.type === "llm_end" && event.text === "compact summary");
-    expect(directEnd).toMatchObject({ usage: { input: 11, output: 5, cacheRead: 3, cacheWrite: 2 } });
-    expect(summary).toMatchObject({ llmCalls: 2, input: 26, output: 8 });
+    const completionCount = complete.mock.calls.length;
+    expect(completionCount).toBeGreaterThan(2);
+    expect(complete.mock.calls.some(([, context]) => !isDigestRequest(context))).toBe(true);
+    const runSummary = (await store.list()).runs[0]!;
+    const events = await store.read(runSummary.id);
+    const directEnds = events.filter((event) => event.type === "llm_end" && event.text?.includes("compact summary"));
+    expect(directEnds).toHaveLength(completionCount);
+    for (const event of directEnds) {
+      expect(event).toMatchObject({ usage: { input: 11, output: 5, cacheRead: 3, cacheWrite: 2 } });
+    }
+    expect(runSummary).toMatchObject({ llmCalls: completionCount + 1, input: 10 + completionCount * 16, output: 3 + completionCount * 5 });
     const records = await readJsonl<{ type?: string; usage?: AssistantMessage["usage"] }>(path);
     const usageRecords = records.filter((record) => record.type === "provider_usage");
     expect(usageRecords).toHaveLength(1);
-    expect(usageRecords[0]?.usage).toEqual(summaryUsage);
+    expect(usageRecords[0]?.usage).toEqual({
+      input: completionCount * 11, output: completionCount * 5, cacheRead: completionCount * 3, cacheWrite: completionCount * 2, totalTokens: completionCount * 21,
+      cost: { input: completionCount, output: completionCount * 2, cacheRead: completionCount * 3, cacheWrite: completionCount * 4, total: completionCount * 10 },
+    });
   });
 
   it("does not checkpoint over an unrecovered prefix when a recovery batch fails", async () => {
     const faux = createFaux();
-    faux.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("No additional memory.")));
     const history = Array.from({ length: 512 }, (_, index) => [user(`old ${index}`), fauxAssistantMessage("reply")]).flat();
     const complete = vi.fn(async () => complete.mock.calls.length === 2
-      ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "summary unavailable" }) : fauxAssistantMessage("prefix summary"));
+      ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "summary unavailable" })
+      : digest("prefix summary"));
     const saved: CompactionRecord[] = [];
     let now = Date.UTC(2026, 9, 20, 10);
     const model = { ...faux.getModel(), contextWindow: 50_000, maxTokens: 512 };
     const cursor = new TranscriptCursor();
     cursor.advance(1024);
-    const compactor = new ContextCompactor({ model, backgroundModel: model, workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete, save: async (record) => { saved.push(record); }, loadHistory: async function* () { yield* history; }, cursor, now: () => new Date(now) });
+    const compactor = new ContextCompactor({
+      model, backgroundModel: model, workspace: dir, getApiKey: () => undefined, complete,
+      save: async (record) => { saved.push(record); }, loadHistory: async function* () { yield* history; }, cursor, now: () => new Date(now),
+    });
     await compactor.transform([user("current")]);
     expect(saved.map((record) => record.through)).toEqual([512]);
     await compactor.transform([user("current")]);
@@ -125,22 +147,17 @@ describe("context compaction", () => {
     expect(saved.map((record) => record.through)).toEqual([512, 1024]);
   });
 
-  it("rescues memory silently, summarizes older turns, preserves full UI history and restores the summary", async () => {
+  it("persists one digest checkpoint and projects its memory while preserving visible history", async () => {
     const path = join(dir, "session.jsonl");
-    const history = [user("主人喜欢香港".repeat(400)), fauxAssistantMessage("记住了"), user("最近原文"), fauxAssistantMessage("最近回复")];
+    const original = "主人喜欢香港".repeat(100);
+    const history = [user(original), fauxAssistantMessage("记住了"), user("最近原文"), fauxAssistantMessage("最近回复")];
     for (const message of history) await appendJsonl(path, message);
     const faux = createFaux();
-    const rescueFaux = createFaux();
-    rescueFaux.setResponses([
-      fauxAssistantMessage(fauxToolCall("append_memory", { content: "主人喜欢香港" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("silent rescue complete"),
-      ...Array.from({ length: 30 }, () => fauxAssistantMessage("无需更多记忆")),
-    ]);
     faux.setResponses([
       (ctx) => {
         expect(JSON.stringify(ctx.messages)).toContain("主人喜欢香港摘要");
         expect(JSON.stringify(ctx.messages)).toContain("最近原文");
-        expect(JSON.stringify(ctx.messages)).not.toContain("主人喜欢香港".repeat(400));
+        expect(JSON.stringify(ctx.messages)).not.toContain(original);
         return fauxAssistantMessage("可见回复");
       },
       (ctx) => {
@@ -149,28 +166,38 @@ describe("context compaction", () => {
       },
     ]);
     const model = { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 };
-    const complete = vi.fn(async () => fauxAssistantMessage("主人喜欢香港摘要"));
+    const complete = vi.fn(async () => digest("主人喜欢香港摘要", "主人喜欢香港"));
     const events: unknown[] = [];
-    const opts = { key: "wechat", transcriptPath: path, model, tools: [], streamFn: ((m, ctx, opts) => getCurrentSystemPrompt(ctx.messages).includes("silently rescuing") ? fauxStreamFn(rescueFaux)(m, ctx, opts) : fauxStreamFn(faux)(m, ctx, opts)) satisfies import("@earendil-works/pi-agent-core").StreamFn, getApiKey: () => undefined,
-      buildSystemPrompt: async () => "SYSTEM", emit: (e: unknown) => { events.push(e); },
-      compaction: { backgroundModel: model, complete, workspace: dir, keepTurns: 2, now: () => new Date(2026, 9, 3) },
+    const opts = {
+      key: "wechat", transcriptPath: path, model, tools: [], streamFn: fauxStreamFn(faux), getApiKey: () => undefined,
+      buildSystemPrompt: async () => "SYSTEM", emit: (event: unknown) => { events.push(event); },
+      compaction: { backgroundModel: model, complete, workspace: dir, keepTurns: 2, threshold: 0.1, now: () => new Date(2026, 9, 3, 12) },
     };
     const session = await Session.open(opts);
     session.send("现在请求");
     await session.whenIdle();
-    expect(JSON.stringify((session as unknown as { agent: { state: { messages: unknown[] } } }).agent.state.messages)).not.toContain("主人喜欢香港".repeat(400));
-    expect(await readFile(join(dir, "memory", "2026-10-03.md"), "utf8")).toContain("主人喜欢香港");
-    expect(JSON.stringify(events)).not.toContain("silent rescue");
-    expect(JSON.stringify(events)).not.toContain("append_memory");
-    expect(session.history().items.map((i) => i.kind)).toEqual(["user", "assistant", "user", "assistant", "user", "assistant"]);
-    const records = await readJsonl<{ kind?: string }>(path);
-    expect(records.filter((r) => r.kind === "compaction")).toHaveLength(1);
-    const restored = await Session.open(opts);
-    const summaryCalls = complete.mock.calls.length;
-    expect(restored.history().items).toEqual(session.history().items);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(session.successfulReply).toBe("可见回复");
+    expect(JSON.stringify((session as unknown as { agent: { state: { messages: unknown[] } } }).agent.state.messages)).not.toContain(original);
+    expect(JSON.stringify(events)).toContain("可见回复");
+    expect(JSON.stringify(events)).not.toContain("主人喜欢香港摘要");
+    expect(session.history().items.map((item) => item.kind)).toEqual(["user", "assistant", "user", "assistant", "user", "assistant"]);
+    const records = await readJsonl<CompactionRecord>(path);
+    const checkpoint = records.find((record) => record.kind === "compaction")!;
+    expect(checkpoint).toMatchObject({ summary: "主人喜欢香港摘要", memory: "主人喜欢香港" });
+    expect(checkpoint.id).toMatch(UUID);
+    const note = await readFile(join(dir, "memory", "2026-10-03.md"), "utf8");
+    expect(note).toContain(`<!-- vex-compaction:${checkpoint.id} -->`);
+    expect(note).toContain("主人喜欢香港");
+    const visibleHistory = session.history().items;
+    await session.dispose();
+    const restored = await Session.open({ ...opts, compaction: { ...opts.compaction, threshold: 1 } });
+    expect(restored.history().items).toEqual(visibleHistory);
     restored.send("继续");
     await restored.whenIdle();
-    expect(complete).toHaveBeenCalledTimes(summaryCalls);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(await readFile(join(dir, "memory", "2026-10-03.md"), "utf8")).toBe(note);
+    await restored.dispose();
   });
 
   it("maps condensed tool results to absolute transcript positions after a released prefix and a restart", async () => {
@@ -179,8 +206,6 @@ describe("context compaction", () => {
     await appendJsonl(path, fauxAssistantMessage("older answer"));
     const raw = "y".repeat(8000);
     const faux = createFaux();
-    const rescue = createFaux();
-    rescue.setResponses(Array.from({ length: 20 }, () => fauxAssistantMessage("No additional memory.")));
     const contexts: string[] = [];
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("fetch", {}, { id: "big" }), { stopReason: "toolUse" }),
@@ -191,18 +216,19 @@ describe("context compaction", () => {
       name: "fetch", label: "Fetch", description: "Fetch", parameters: Type.Object({}),
       execute: async () => ({ content: [{ type: "text" as const, text: raw }], details: {} }),
     };
-    const complete = vi.fn(async () => fauxAssistantMessage("condensed"));
+    const complete = vi.fn(async (_model, context) => isDigestRequest(context) ? digest("older summary", "older memory") : fauxAssistantMessage("condensed"));
     const model = { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 };
-    const opts = { key: "wechat", transcriptPath: path, model, tools: [fetch], getApiKey: () => undefined, buildSystemPrompt: async () => "SYSTEM", emit: () => {},
-      streamFn: ((m, context, options) => getCurrentSystemPrompt(context.messages).includes("silently rescuing") ? fauxStreamFn(rescue)(m, context, options) : fauxStreamFn(faux)(m, context, options)) satisfies import("@earendil-works/pi-agent-core").StreamFn,
+    const opts = {
+      key: "wechat", transcriptPath: path, model, tools: [fetch], getApiKey: () => undefined,
+      buildSystemPrompt: async () => "SYSTEM", emit: () => {}, streamFn: fauxStreamFn(faux),
       compaction: { backgroundModel: model, complete, workspace: dir, keepTurns: 1, threshold: 0.1 },
     };
     const session = await Session.open(opts);
     session.send("fetch it");
     await session.whenIdle();
     await session.dispose();
-    const records = await readJsonl<{ kind?: string }>(path);
-    const checkpoint = records.find((record): record is CompactionRecord => record.kind === "compaction");
+    const records = await readJsonl<CompactionRecord>(path);
+    const checkpoint = records.find((record) => record.kind === "compaction");
     expect(checkpoint?.through).toBe(2);
     expect(checkpoint?.replacements).toEqual([{ index: 4, content: "condensed" }]);
     const restored = await Session.open({ ...opts, compaction: { ...opts.compaction, threshold: 1 } });
@@ -217,78 +243,174 @@ describe("context compaction", () => {
     }
   });
 
-  it("does not summarize or rescue below threshold", async () => {
+  it("does not compact below threshold", async () => {
     const faux = createFaux();
     const complete = vi.fn();
-    const compactor = new ContextCompactor({ model: faux.getModel(), backgroundModel: faux.getModel(), workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete, save: vi.fn() });
+    const compactor = new ContextCompactor({ model: faux.getModel(), backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined, complete, save: vi.fn() });
     const messages = [user("短消息")];
     expect(await compactor.transform(messages)).toEqual(messages);
     expect(complete).not.toHaveBeenCalled();
   });
 
-  it("keeps original context and no summary record when background summary fails", async () => {
+  it.each([
+    ["invalid JSON", () => fauxAssistantMessage("not JSON")],
+    ["an empty summary", () => digest("  ", "memory")],
+    ["a missing memory field", () => fauxAssistantMessage('{"summary":"valid"}')],
+    ["an extra field", () => fauxAssistantMessage('{"summary":"valid","memory":"","extra":true}')],
+  ])("rejects %s without saving or projecting and retains the failure throttle", async (_name, response) => {
     const faux = createFaux();
-    faux.setResponses([fauxAssistantMessage("no memory")]);
     const save = vi.fn();
     const onError = vi.fn();
     const messages = [user("x".repeat(1000)), fauxAssistantMessage("a"), user("new")];
-    const compactor = new ContextCompactor({ model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, threshold: 0.1, backgroundModel: faux.getModel(), workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete: async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }), save, keepTurns: 1, onError });
+    let now = Date.UTC(2026, 9, 20, 10);
+    const complete = vi.fn(async () => response());
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, threshold: 0.1,
+      backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined, complete, save, keepTurns: 1, onError, now: () => new Date(now),
+    });
+    const signal = new AbortController().signal;
+    expect(await compactor.transform(messages, signal)).toEqual(messages);
+    await compactor.transform(messages, signal);
+    await compactor.transform(messages, new AbortController().signal);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(save).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledOnce();
+    expect(await listDailyNotes(dir)).toEqual([]);
+    now += 5 * 60_000;
+    await compactor.transform(messages, new AbortController().signal);
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+    expect(await listDailyNotes(dir)).toEqual([]);
+  });
+
+  it("keeps original context and no checkpoint when the provider fails", async () => {
+    const faux = createFaux();
+    const save = vi.fn();
+    const onError = vi.fn();
+    const messages = [user("x".repeat(1000)), fauxAssistantMessage("a"), user("new")];
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, threshold: 0.1,
+      backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined,
+      complete: async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }), save, keepTurns: 1, onError,
+    });
     expect(await compactor.transform(messages)).toEqual(messages);
     expect(save).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledOnce();
+    expect(await listDailyNotes(dir)).toEqual([]);
   });
 
-  it("aborts a silent rescue promptly without publishing or persisting its output", async () => {
-    const path = join(dir, "aborted.jsonl");
-    await appendJsonl(path, user("事实".repeat(500)));
-    await appendJsonl(path, fauxAssistantMessage("旧回复"));
-    const faux = createFaux(10);
-    faux.setResponses([fauxAssistantMessage("silent ".repeat(100)), fauxAssistantMessage("never")]);
-    const complete = vi.fn();
-    const events: unknown[] = [];
-    const session = await Session.open({ key: "wechat", transcriptPath: path, model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, tools: [], streamFn: fauxStreamFn(faux), getApiKey: () => undefined, buildSystemPrompt: async () => "SYSTEM", emit: (e) => { events.push(e); }, compaction: { backgroundModel: faux.getModel(), complete, workspace: dir, keepTurns: 1, threshold: 0.1 } });
-    session.send("新请求");
-    await new Promise((r) => setTimeout(r, 100));
-    session.stop();
-    await session.whenIdle();
-    expect(complete).not.toHaveBeenCalled();
-    expect(JSON.stringify(events)).not.toContain("silent");
-    expect(JSON.stringify(await readJsonl(path))).not.toContain("compaction");
+  it("aborts during a leaf without saving a checkpoint or note", async () => {
+    const faux = createFaux();
+    const controller = new AbortController();
+    const save = vi.fn();
+    const onError = vi.fn();
+    const complete = vi.fn(async () => {
+      controller.abort();
+      return digest("must not persist", "must not persist");
+    });
+    const messages = [user("重要事实".repeat(500)), fauxAssistantMessage("回复"), user("最新请求")];
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir,
+      getApiKey: () => undefined, keepTurns: 1, threshold: 0.1, save, complete, onError,
+    });
+    expect(await compactor.transform(messages, controller.signal)).toEqual(messages);
+    expect(complete).toHaveBeenCalledOnce();
+    expect(save).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(await listDailyNotes(dir)).toEqual([]);
   });
 
-  it("preserves tool-call/result pairing in retained turns and restores latest summary", async () => {
+  it("aborts during a merge without saving a checkpoint or note", async () => {
+    const faux = createFaux();
+    const controller = new AbortController();
+    const save = vi.fn();
+    let leaves = 0;
+    const complete = vi.fn(async (_model, context) => {
+      if (isDigestRequest(context)) return digest(`leaf ${++leaves}`, `memory ${leaves}`);
+      controller.abort();
+      return fauxAssistantMessage("merged summary");
+    });
+    const messages = [user("重要事实".repeat(1200)), fauxAssistantMessage("回复"), user("最新请求")];
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 },
+      backgroundModel: { ...faux.getModel(), contextWindow: 500, maxTokens: 32 }, workspace: dir,
+      getApiKey: () => undefined, keepTurns: 1, threshold: 0.1, save, complete,
+    });
+    expect(await compactor.transform(messages, controller.signal)).toEqual(messages);
+    expect(leaves).toBeGreaterThan(1);
+    expect(complete.mock.calls.length).toBeGreaterThan(leaves);
+    expect(save).not.toHaveBeenCalled();
+    expect(await listDailyNotes(dir)).toEqual([]);
+  });
+
+  it("merges only leaf summaries and concatenates memory in transcript order", async () => {
+    const faux = createFaux();
+    const mergeInputs: string[] = [];
+    let saved: CompactionRecord | undefined;
+    let leaves = 0;
+    const complete = vi.fn(async (_model, context) => {
+      if (isDigestRequest(context)) return digest(`leaf summary ${++leaves}`, `leaf memory ${leaves}`);
+      mergeInputs.push(JSON.stringify(context.messages));
+      return fauxAssistantMessage("merged summary");
+    });
+    const messages = [user("叶事实".repeat(600)), fauxAssistantMessage("回复"), user("最新请求")];
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 },
+      backgroundModel: { ...faux.getModel(), contextWindow: 500, maxTokens: 32 }, workspace: dir,
+      getApiKey: () => undefined, keepTurns: 1, threshold: 0.1, complete,
+      save: async (record) => {
+        saved = record;
+        expect(await listDailyNotes(dir)).toEqual([]);
+      },
+      now: () => new Date(2026, 9, 6, 12),
+    });
+    await compactor.transform(messages);
+    expect(leaves).toBeGreaterThan(1);
+    expect(mergeInputs.length).toBeGreaterThan(0);
+    expect(mergeInputs.join("")).not.toContain("leaf memory");
+    expect(saved?.summary).toBe("merged summary");
+    expect(saved?.memory).toBe(Array.from({ length: leaves }, (_, index) => `leaf memory ${index + 1}`).join("\n"));
+    expect(saved?.id).toMatch(UUID);
+    const note = await readFile(join(dir, "memory", "2026-10-06.md"), "utf8");
+    expect(note).toContain(`<!-- vex-compaction:${saved?.id} -->`);
+    for (let index = 1; index <= leaves; index++) {
+      expect(note.indexOf(`leaf memory ${index}`)).toBeGreaterThanOrEqual(0);
+      if (index > 1) expect(note.indexOf(`leaf memory ${index}`)).toBeGreaterThan(note.indexOf(`leaf memory ${index - 1}`));
+    }
+  });
+
+  it("restores an old record without projection or a backfill model call", async () => {
     const faux = createFaux();
     const record: CompactionRecord = { kind: "compaction", through: 2, summary: "older", timestamp: 1 };
     const tool = fauxAssistantMessage(fauxToolCall("read", { path: "USER.md" }, { id: "r" }), { stopReason: "toolUse" });
     const messages = [user("old"), fauxAssistantMessage("old reply"), user("new"), tool, { role: "toolResult" as const, toolCallId: "r", toolName: "read", content: [{ type: "text" as const, text: "result" }], isError: false, timestamp: 2 }];
-    const compactor = new ContextCompactor({ model: faux.getModel(), backgroundModel: faux.getModel(), workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete: vi.fn(), save: vi.fn() }, record);
+    const complete = vi.fn();
+    const compactor = new ContextCompactor({ model: faux.getModel(), backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined, complete, save: vi.fn() }, record);
     const projected = await compactor.transform(messages);
     expect(projected.slice(1)).toEqual(messages.slice(2));
     expect(estimateTokens(projected)).toBeGreaterThan(0);
+    expect(complete).not.toHaveBeenCalled();
+    expect(await listDailyNotes(dir)).toEqual([]);
+    expect(isCompactionRecord(record)).toBe(true);
+    expect(isCompactionRecord({ ...record, id: "checkpoint", memory: "fact" })).toBe(true);
+    expect(isCompactionRecord({ ...record, id: 42 })).toBe(false);
+    expect(isCompactionRecord({ ...record, memory: 42 })).toBe(false);
   });
 
   it("chunks oversized tool results and smaller background windows without losing first or last facts", async () => {
     const faux = createFaux();
-    faux.setResponses(Array.from({ length: 100 }, () => fauxAssistantMessage("无需记忆")));
     const model = { ...faux.getModel(), contextWindow: 1800, maxTokens: 32 };
     const backgroundModel = { ...faux.getModel(), contextWindow: 500, maxTokens: 32 };
     const payload = `首部关键事实${"数据".repeat(1800)}尾部关键事实`;
     const messages = [user("旧要求"), fauxAssistantMessage("旧回复"), user("读取数据"), fauxAssistantMessage(fauxToolCall("read", { path: "large.txt" }, { id: "big" }), { stopReason: "toolUse" }), { role: "toolResult" as const, toolCallId: "big", toolName: "read", content: [{ type: "text" as const, text: payload }], isError: false, timestamp: 2 }];
     const inputs: string[] = [];
     let saved: CompactionRecord | undefined;
-    const opts = {
-      model, backgroundModel, workspace: dir, getApiKey: () => undefined, keepTurns: 1,
-      streamFn: ((m, ctx, options) => {
-        expect(estimateTokens(ctx.messages) + (options?.maxTokens ?? 0)).toBeLessThan(m.contextWindow);
-        return fauxStreamFn(faux)(m, ctx, options);
-      }) satisfies import("@earendil-works/pi-agent-core").StreamFn,
-      complete: (async (m, ctx, options) => {
-        expect(estimateTokens([{ role: "system", content: ctx.systemPrompt ?? "", timestamp: 0 }, ...ctx.messages]) + (options?.maxTokens ?? 0)).toBeLessThan(m.contextWindow);
-        inputs.push(JSON.stringify(ctx.messages));
-        return fauxAssistantMessage("关键事实摘要");
-      }) satisfies import("../src/providers/models.js").CompleteFn,
-      save: async (record: CompactionRecord) => { saved = record; },
+    const complete: CompleteFn = async (currentModel, context, options) => {
+      expect(estimateTokens([{ role: "system", content: context.systemPrompt ?? "", timestamp: 0 }, ...context.messages]) + (options?.maxTokens ?? 0)).toBeLessThan(currentModel.contextWindow);
+      inputs.push(JSON.stringify(context.messages));
+      return isDigestRequest(context) ? digest("关键事实摘要") : fauxAssistantMessage("关键事实摘要");
     };
+    const opts = { model, backgroundModel, workspace: dir, getApiKey: () => undefined, keepTurns: 1, complete, save: async (record: CompactionRecord) => { saved = record; } };
     const projected = await new ContextCompactor(opts).transform(messages);
     expect(inputs.join("")).toContain("首部关键事实");
     expect(inputs.join("")).toContain("尾部关键事实");
@@ -299,60 +421,44 @@ describe("context compaction", () => {
     expect(await new ContextCompactor(opts, saved).transform(messages)).toEqual(projected);
   });
 
-  it("does not persist a partial multi-chunk summary after cancellation", async () => {
+  it("digests only newly replaced messages and keeps the existing summary separate", async () => {
     const faux = createFaux();
-    faux.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("无需记忆")));
-    const controller = new AbortController();
-    const save = vi.fn();
-    let calls = 0;
-    const messages = [user("重要事实".repeat(500)), fauxAssistantMessage("回复"), user("最新请求")];
-    const compactor = new ContextCompactor({ model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, backgroundModel: { ...faux.getModel(), contextWindow: 500, maxTokens: 32 }, workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, keepTurns: 1, save, complete: async () => { if (++calls === 2) controller.abort(); return fauxAssistantMessage("片段摘要"); } });
-    expect(await compactor.transform(messages, controller.signal)).toEqual(messages);
-    expect(calls).toBe(2);
-    expect(save).not.toHaveBeenCalled();
-  });
-
-  const rescueSetup = () => {
-    const faux = createFaux();
-    faux.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("无需记忆")));
-    const prompts: string[] = [];
-    const streamFn: import("@earendil-works/pi-agent-core").StreamFn = (m, ctx, options) => {
-      prompts.push(JSON.stringify(ctx.messages));
-      return fauxStreamFn(faux)(m, ctx, options);
-    };
-    return { faux, prompts, streamFn };
-  };
-
-  it("rescues only the messages newly replaced by a compaction", async () => {
-    const { faux, prompts, streamFn } = rescueSetup();
     const record: CompactionRecord = { kind: "compaction", through: 2, summary: "既有摘要内容", timestamp: 1 };
     const messages = [user("已处理的旧事实"), fauxAssistantMessage("旧回复"), user("新替换的事实".repeat(100)), fauxAssistantMessage("中间回复"), user("保留的最近原文")];
-    const complete = vi.fn(async () => fauxAssistantMessage("新摘要"));
-    const compactor = new ContextCompactor({ model: { ...faux.getModel(), contextWindow: 1000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir, streamFn, getApiKey: () => undefined, complete, save: vi.fn(), keepTurns: 1, threshold: 0.1 }, record);
+    const requests: string[] = [];
+    const complete = vi.fn(async (_model, context) => {
+      requests.push(JSON.stringify(context.messages));
+      return digest("新摘要", "新记忆");
+    });
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 1000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir,
+      getApiKey: () => undefined, complete, save: vi.fn(), keepTurns: 1, threshold: 0.1,
+    }, record);
     await compactor.transform(messages);
-    const sent = prompts.join("");
+    expect(complete).toHaveBeenCalledOnce();
+    const sent = requests.join("");
     expect(sent).toContain("新替换的事实");
     expect(sent).not.toContain("已处理的旧事实");
-    expect(sent).not.toContain("既有摘要内容");
+    expect(sent).toContain("Existing summary");
+    expect(sent).toContain("既有摘要内容");
     expect(sent).not.toContain("保留的最近原文");
-    prompts.length = 0;
     await compactor.transform(messages);
-    expect(prompts).toEqual([]);
+    expect(complete).toHaveBeenCalledOnce();
   });
 
-  it("does not re-run rescue or summary after a failure in the same run or within five minutes", async () => {
-    const { faux, prompts, streamFn } = rescueSetup();
+  it("does not retry a failed provider in the same run or within five minutes", async () => {
+    const faux = createFaux();
     const onError = vi.fn();
     const complete = vi.fn(async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }));
     const messages = [user("x".repeat(1000)), fauxAssistantMessage("a"), user("new")];
     let now = Date.UTC(2026, 9, 20, 10);
-    const compactor = new ContextCompactor({ model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, threshold: 0.1, backgroundModel: faux.getModel(), workspace: dir, streamFn, getApiKey: () => undefined, complete, save: vi.fn(), keepTurns: 1, onError, now: () => new Date(now) });
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, threshold: 0.1,
+      backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined, complete, save: vi.fn(), keepTurns: 1, onError, now: () => new Date(now),
+    });
     const signal = new AbortController().signal;
     await compactor.transform(messages, signal);
-    const rescues = prompts.length;
-    expect(rescues).toBeGreaterThan(0);
     await compactor.transform([...messages, fauxAssistantMessage("b")], signal);
-    expect(prompts).toHaveLength(rescues);
     expect(complete).toHaveBeenCalledOnce();
     expect(onError).toHaveBeenCalledOnce();
     now += 4 * 60_000;
@@ -361,32 +467,32 @@ describe("context compaction", () => {
     now += 60_000;
     await compactor.transform(messages, new AbortController().signal);
     expect(complete).toHaveBeenCalledTimes(2);
-    expect(prompts).toHaveLength(rescues);
   });
 
   it("returns a trimmed projection instead of throwing when over budget after a failure", async () => {
     const faux = createFaux();
-    faux.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("无需记忆")));
     const onError = vi.fn();
     const call = fauxAssistantMessage(fauxToolCall("read", { path: "a" }, { id: "c" }), { stopReason: "toolUse" });
     const result = { role: "toolResult" as const, toolCallId: "c", toolName: "read", content: [{ type: "text" as const, text: "结果" }], isError: false, timestamp: 2 };
     const messages = [user("旧".repeat(900)), fauxAssistantMessage("旧回复".repeat(100)), user("最新"), call, result];
-    const compactor = new ContextCompactor({ model: { ...faux.getModel(), contextWindow: 1000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete: async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }), save: vi.fn(), keepTurns: 1, onError });
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 1000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir,
+      getApiKey: () => undefined, complete: async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }), save: vi.fn(), keepTurns: 1, onError,
+    });
     const projected = await compactor.transform(messages);
     expect(projected).toEqual(messages.slice(2));
     expect(estimateTokens(projected)).toBeLessThanOrEqual(850);
     expect(onError).toHaveBeenCalledOnce();
   });
 
-  it("rechecks the latest request after a failed summary and makes no main provider call", async () => {
+  it("rechecks the latest request after a failed digest and makes no main provider call", async () => {
     const path = join(dir, "failed-summary.jsonl");
     await appendJsonl(path, user("older request"));
     await appendJsonl(path, fauxAssistantMessage("older reply"));
     const faux = createFaux();
-    faux.setResponses([fauxAssistantMessage("rescue finished")]);
     let mainCalls = 0;
     const streamFn: import("@earendil-works/pi-agent-core").StreamFn = (model, context, options) => {
-      if (!getCurrentSystemPrompt(context.messages).includes("silently rescuing")) mainCalls++;
+      mainCalls++;
       return fauxStreamFn(faux)(model, context, options);
     };
     const complete = vi.fn(async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "summary failed" }));
@@ -413,13 +519,17 @@ describe("context compaction", () => {
     expect(estimateTokens(messages)).toBeLessThan(100);
     const complete = vi.fn(async () => fauxAssistantMessage("摘要"));
     const model = { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 };
-    const compactor = new ContextCompactor({ model, backgroundModel: model, workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete, save: vi.fn() });
+    const compactor = new ContextCompactor({ model, backgroundModel: model, workspace: dir, getApiKey: () => undefined, complete, save: vi.fn() });
     expect(await compactor.transform(messages)).not.toEqual(messages);
     expect(complete).toHaveBeenCalled();
-    faux.setResponses(Array.from({ length: 30 }, () => fauxAssistantMessage("无需记忆")));
     const inputs: string[] = [];
-    const summarizing = new ContextCompactor({ model, backgroundModel: model, workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, keepTurns: 1, threshold: 0.01, save: vi.fn(),
-      complete: async (_m, ctx) => { inputs.push(JSON.stringify(ctx.messages)); return fauxAssistantMessage("摘要"); } });
+    const summarizing = new ContextCompactor({
+      model, backgroundModel: model, workspace: dir, getApiKey: () => undefined, keepTurns: 1, threshold: 0.01, save: vi.fn(),
+      complete: async (_model, context) => {
+        inputs.push(JSON.stringify(context.messages));
+        return digest("摘要");
+      },
+    });
     await summarizing.transform([...messages, user("再看"), fauxAssistantMessage("好")]);
     expect(inputs.join("")).toContain("[image]");
     expect(inputs.join("")).not.toContain("QUJD");
@@ -429,7 +539,7 @@ describe("context compaction", () => {
     const faux = createFaux();
     const onError = vi.fn();
     const model = { ...faux.getModel(), contextWindow: 10000, maxTokens: 4000 };
-    const compactor = new ContextCompactor({ model, backgroundModel: model, workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete: vi.fn(), save: vi.fn(), threshold: 0.3, onError });
+    const compactor = new ContextCompactor({ model, backgroundModel: model, workspace: dir, getApiKey: () => undefined, complete: vi.fn(), save: vi.fn(), threshold: 0.3, onError });
     await compactor.transform([user("字".repeat(6500))]);
     expect(onError).toHaveBeenCalledOnce();
   });
@@ -444,11 +554,69 @@ describe("context compaction", () => {
     expect(() => estimateTokens([call])).not.toThrow();
   });
 
+  it("recovers an unprojected checkpoint locally on its checkpoint date exactly once", async () => {
+    const faux = createFaux();
+    const record: CompactionRecord = {
+      kind: "compaction", through: 2, summary: "restored summary", timestamp: new Date(2026, 9, 3, 12).getTime(),
+      id: "019a48f5-e56c-4ac1-9e4b-c8f964b138d1", memory: "durable memory",
+    };
+    const messages = [user("old"), fauxAssistantMessage("old reply"), user("current")];
+    const complete = vi.fn();
+    const save = vi.fn();
+    const opts = {
+      model: faux.getModel(), backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined,
+      complete, save, now: () => new Date(2026, 9, 5, 12),
+    };
+    await new ContextCompactor(opts, record).transform(messages);
+    await new ContextCompactor(opts, record).transform(messages);
+    await Promise.all([
+      new ContextCompactor(opts, record).transform(messages),
+      new ContextCompactor(opts, record).transform(messages),
+    ]);
+    const note = await readFile(join(dir, "memory", "2026-10-03.md"), "utf8");
+    expect(note.match(/<!-- vex-compaction:019a48f5-e56c-4ac1-9e4b-c8f964b138d1 -->/g)).toHaveLength(1);
+    expect(note.match(/durable memory/g)).toHaveLength(1);
+    expect(await listDailyNotes(dir)).toEqual(["memory/2026-10-03.md"]);
+    expect(complete).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("keeps a saved summary after projection failure and retries locally without throttling later digests", async () => {
+    const faux = createFaux();
+    await writeFile(join(dir, "memory"), "not a directory");
+    const saved: CompactionRecord[] = [];
+    const onError = vi.fn();
+    const complete = vi.fn(async () => digest("new summary", "new memory"));
+    const messages = [user("旧事实".repeat(300)), fauxAssistantMessage("旧回复"), user("当前")];
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 2000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir,
+      getApiKey: () => undefined, keepTurns: 1, threshold: 0.1, complete, onError,
+      save: async (record) => { saved.push(record); }, now: () => new Date(2026, 9, 7, 12),
+    });
+    const projected = await compactor.transform(messages);
+    expect(JSON.stringify(projected)).toContain("new summary");
+    expect(saved).toHaveLength(1);
+    expect(onError).toHaveBeenCalledOnce();
+    expect(complete).toHaveBeenCalledOnce();
+
+    await rm(join(dir, "memory"));
+    const later = [...messages, fauxAssistantMessage("当前回复"), user("后来事实".repeat(300)), fauxAssistantMessage("后来回复"), user("最后")];
+    await compactor.transform(later);
+    const note = await readFile(join(dir, "memory", "2026-10-07.md"), "utf8");
+    expect(note.match(/new memory/g)).toHaveLength(2);
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(saved).toHaveLength(2);
+    expect(onError).toHaveBeenCalledOnce();
+  });
+
   it("ignores a stale record beyond the history when trimming", async () => {
     const faux = createFaux();
     const record: CompactionRecord = { kind: "compaction", through: 99, summary: "旧摘要", timestamp: 1 };
     const messages = [user("旧".repeat(900)), fauxAssistantMessage("回复"), user("最新")];
-    const compactor = new ContextCompactor({ model: { ...faux.getModel(), contextWindow: 1000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir, streamFn: fauxStreamFn(faux), getApiKey: () => undefined, complete: async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }), save: vi.fn(), keepTurns: 1, threshold: 0.1 }, record);
+    const compactor = new ContextCompactor({
+      model: { ...faux.getModel(), contextWindow: 1000, maxTokens: 32 }, backgroundModel: faux.getModel(), workspace: dir,
+      getApiKey: () => undefined, complete: async () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "failed" }), save: vi.fn(), keepTurns: 1, threshold: 0.1,
+    }, record);
     expect(await compactor.transform(messages)).toEqual(messages.slice(2));
   });
 });

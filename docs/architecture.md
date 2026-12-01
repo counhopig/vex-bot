@@ -30,7 +30,7 @@ Stack: TypeScript (ESM, strict), `@earendil-works/pi-ai` and `@earendil-works/pi
 | `channels/wechat/` | iLink long polling, owner check, message delivery, QR login, credential reload |
 | `web/` | WebChat front end: session list, chat, approvals, settings, run traces |
 | `trace/` | Run traces: one record per run of its model calls, tool calls, approvals, checks and outcome, with the store and the WebChat feed |
-| `context/` | System prompt assembly, context compaction, memory rescue and the request budget |
+| `context/` | System prompt assembly, context compaction, durable memory digests and the request budget |
 | `links/` | Original-source reading for shared links and `LinkActionController`, the turn controller that runs the owner's link actions |
 | `tools/` | Built-in tools, MCP bridge, `delegate` sub-agent |
 | `policy/` | Approval policy, pending approvals and the execution gate |
@@ -76,12 +76,12 @@ Interactive, Wiki, consolidation, heartbeat, and delegate runs use separate inst
 
 When the projected history exceeds `compaction.threshold` of the context window (hard limit: the smaller of 85% and the window minus the model's output reservation), or the working history reaches 512 messages or 8 MiB of serialized data:
 
-1. Memory rescue: the messages about to be replaced are shown to a background run that appends lasting facts to today's `memory/YYYY-MM-DD.md`. Only messages not already rescued are processed.
-2. Summary: the background model summarises the older messages; the summary replaces them and recent turns stay verbatim.
+1. Digest: one background-model leaf call returns strict JSON with a nonempty context `summary` and a possibly empty `memory` delta. The existing summary is supplied separately and never mined for new memory. Oversized input is split into leaf digests; merge rounds receive only leaf summaries, while memory deltas are concatenated in transcript order.
+2. Checkpoint: a UUID, merged summary and combined memory are saved together before the memory is projected into `memory/YYYY-MM-DD.md`. The checkpoint timestamp selects the date, and an HTML `vex-compaction` UUID marker makes the append idempotent under the workspace file lock.
 
-The JSONL transcript keeps every message. Completed runs release durably summarized messages and condensed tool payloads from memory. The recent model window is bounded by 512 messages and 8 MiB, with one complete turn retained even if it exceeds these limits; tool calls and results are never separated. Without compaction, the model sees only this recent window. The request budget still checks every assembled provider request.
+The JSONL transcript keeps every message and is authoritative for both compaction outputs. Completed runs release durably summarized messages and condensed tool payloads from memory. The recent model window is bounded by 512 messages and 8 MiB, with one complete turn retained even if it exceeds these limits; tool calls and results are never separated. Without compaction, the model sees only this recent window. The request budget still checks every assembled provider request.
 
-Session restoration streams the transcript into a bounded window. An older prefix without a saved summary is rescued and summarized from disk in batches on the next model request. Checkpoints use absolute transcript message indices, so recovery resumes after the last saved batch. A failed recovery does not mark the missing prefix as summarized; a failed compaction or recovery is not retried within the same run or for five minutes after it failed.
+Session restoration streams the transcript into a bounded window. An older prefix without a saved summary is digested from disk in batches on the next model request. A restored checkpoint whose memory has not been projected is appended locally without another model call, including after a crash; repeated recovery cannot duplicate the marked entry. Legacy checkpoints without a UUID or memory restore unchanged and are never backfilled by a model. Checkpoints use absolute transcript message indices, so recovery resumes after the last saved batch. A failed digest does not mark the missing prefix as summarized and is not retried within the same run or for five minutes. A daily-note projection failure is reported without invalidating the saved checkpoint or activating that model-failure throttle.
 
 WebChat opens the latest history page and loads older pages through “Earlier messages”. Each page contains at most 100 rendered items and approximately 1 MiB, retaining at least one complete item. The optional `before` cursor on `open` refers to a rendered-item index, so new messages do not shift existing cursors. Historical pages scan a fixed transcript snapshot with bounded memory, starting from the nearest indexed byte offset (one every 1,000 items, extended as the transcript grows and rebuilt if it is rewritten).
 

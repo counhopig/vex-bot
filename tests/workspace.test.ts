@@ -2,6 +2,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WORKSPACE_TEMPLATES } from "../src/workspace/templates.js";
+import * as workspace from "../src/workspace/workspace.js";
 import { appendWorkspaceFile, ensureWorkspace, listDailyNotes, readWorkspaceFile, residentLimitWarning, saveWorkspaceFile, WorkspaceConflictError } from "../src/workspace/workspace.js";
 import { writeFileAtomic } from "../src/store/atomic.js";
 import { withFileLock } from "../src/store/fileLock.js";
@@ -71,6 +72,45 @@ describe("appendWorkspaceFile", () => {
     release();
     await Promise.all([edit, append]);
     expect(await readFile(note, "utf8")).toBe("edited\nremembered\n");
+  });
+});
+
+describe("appendWorkspaceFileOnce", () => {
+  it("creates the parent and appends one trimmed entry across sequential and concurrent calls", async () => {
+    const note = join(dir, "new", "memory", "2026-10-11.md");
+    const marker = "<!-- vex-compaction:checkpoint-1 -->";
+    await Promise.all([
+      workspace.appendWorkspaceFileOnce(note, marker, "  remembered fact  \n"),
+      workspace.appendWorkspaceFileOnce(note, marker, "  remembered fact  \n"),
+      workspace.appendWorkspaceFileOnce(note, marker, "  remembered fact  \n"),
+    ]);
+    await workspace.appendWorkspaceFileOnce(note, marker, "a duplicate with different text");
+    expect(await readFile(note, "utf8")).toBe(`${marker}\nremembered fact\n`);
+
+    await workspace.appendWorkspaceFileOnce(note, "<!-- vex-compaction:checkpoint-2 -->", "second fact");
+    expect(await readFile(note, "utf8")).toBe(`${marker}\nremembered fact\n\n<!-- vex-compaction:checkpoint-2 -->\nsecond fact\n`);
+  });
+
+  it("uses the same per-file lock as a read-modify-write", async () => {
+    const note = join(dir, "memory", "2026-10-11.md");
+    await mkdir(join(dir, "memory"), { recursive: true });
+    await writeFile(note, "existing\n");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    const edit = withFileLock(note, async (target) => {
+      const before = await readFile(target, "utf8");
+      started();
+      await held;
+      await writeFileAtomic(target, before.replace("existing", "edited"));
+    });
+    await reading;
+    const append = workspace.appendWorkspaceFileOnce(note, "<!-- checkpoint -->", "remembered");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await Promise.all([edit, append]);
+    expect(await readFile(note, "utf8")).toBe("edited\n\n<!-- checkpoint -->\nremembered\n");
   });
 });
 

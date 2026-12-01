@@ -42,7 +42,7 @@ export interface SessionOptions {
   emit: (event: SessionEvent) => void;
   onError?: (err: unknown) => void;
   retry?: { attempts: number; baseDelayMs: number };
-  compaction?: Omit<CompactionOptions, "model" | "streamFn" | "getApiKey" | "save" | "loadHistory" | "cursor">;
+  compaction?: Omit<CompactionOptions, "model" | "getApiKey" | "save" | "loadHistory" | "cursor">;
   onRunEnd?: () => Promise<void>;
   onOwnerMessage?: () => void;
   onOwnerInteraction?: (count: number) => Promise<void>;
@@ -151,7 +151,7 @@ export class Session {
     this.recentHistory = history;
     this.transcriptHistory = new TranscriptHistory(opts.transcriptPath);
     this.compactor = opts.compaction ? new ContextCompactor({
-      ...opts.compaction, model: opts.model, streamFn: opts.streamFn, getApiKey: opts.getApiKey, initialOffset: window.offset,
+      ...opts.compaction, model: opts.model, getApiKey: opts.getApiKey, initialOffset: window.offset,
       complete: tracedComplete(opts.compaction.complete, this.currentTrace, (usage) => {
         this.pendingProviderUsage = addUsage(this.pendingProviderUsage, usage);
       }),
