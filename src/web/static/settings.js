@@ -18,7 +18,7 @@ const MODEL_FIELDS = [
 ];
 
 const BACKGROUND_FIELDS = [
-  { path: "background.same", label: "Use the main model for background work", type: "bool", help: "The background model writes conversation titles, context summaries, heartbeats, memory consolidation and link summaries." },
+  { path: "background.same", label: "Use the main model for background work", type: "bool", help: "The background model writes context summaries, heartbeats, memory consolidation and link summaries." },
   { path: "backgroundModel.provider", label: "Provider", type: "provider", when: (draft) => !draft["background.same"] },
   { path: "backgroundModel.id", label: "Model", type: "model", of: "backgroundModel.provider", when: (draft) => !draft["background.same"] },
   { path: "backgroundModel.thinking", label: "Thinking level", type: "select", options: ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"], when: (draft) => !draft["background.same"] },

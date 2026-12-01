@@ -10,7 +10,6 @@ import type { Session } from "./core/session.js";
 import { SessionManager } from "./core/sessionManager.js";
 import { DEVICE_SESSION_KEY, scheduleTargetKey, WECHAT_SESSION_KEY, webSessionKey } from "./core/sessionKey.js";
 import { DeviceChannel } from "./channels/device/channel.js";
-import { createTitleGenerator } from "./core/title.js";
 import { createOwnerDelivery } from "./core/delivery.js";
 import { isLoopback, WebAuth } from "./gateway/auth.js";
 import { Gateway } from "./gateway/server.js";
@@ -181,7 +180,6 @@ export async function startDaemon(opts: DaemonOptions): Promise<Daemon> {
       paths,
       bus,
       openSession,
-      generateTitle: createTitleGenerator({ model: backgroundModel, complete: models.completeSimple, getApiKey }),
       onError: (err) => log.warn({ err }, "session manager task failed"),
       // A WebChat session waiting for the owner's approval stays open until the answer arrives.
       retain: (key) => approvals.pending().some((request) => request.sessionKey === key),

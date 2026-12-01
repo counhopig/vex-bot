@@ -60,7 +60,7 @@ async function chat(text: string): Promise<string> {
   if (created.type !== "session_created") throw new Error("unreachable");
   client.send({ type: "send", sessionId: created.session.id, text });
   await client.waitFor((m) => m.type === "event" && m.event.kind === "busy" && !m.event.busy);
-  // Title generation runs in the background; let it land before the test tears down.
+  // Local title persistence runs in the background; let it land before the test tears down.
   await client.waitFor((m) => m.type === "sessions" && m.sessions.some((x) => x.titled));
   return created.session.id;
 }
@@ -88,7 +88,6 @@ describe("startDaemon", () => {
         systemPrompt = getCurrentSystemPrompt(ctx.messages);
         return fauxAssistantMessage("在的");
       },
-      fauxAssistantMessage("标题"),
     ]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     expect(daemon.url).toBe(`http://127.0.0.1:${daemon.port}`);
@@ -103,7 +102,7 @@ describe("startDaemon", () => {
   });
 
   it("restores conversations after a restart", async () => {
-    faux.setResponses([fauxAssistantMessage("记住了"), fauxAssistantMessage("标题")]);
+    faux.setResponses([fauxAssistantMessage("记住了")]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     const sessionId = await chat("我叫小王");
     client!.close();
@@ -127,7 +126,6 @@ describe("startDaemon", () => {
         prompts.push(getCurrentSystemPrompt(ctx.messages));
         return fauxAssistantMessage("看过了");
       },
-      fauxAssistantMessage("标题"),
     ]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     await chat("看看 https://example.com/a");
@@ -144,7 +142,6 @@ describe("startDaemon", () => {
         toolNames = getCurrentTools(ctx.messages).map((t) => t.name);
         return fauxAssistantMessage("ok");
       },
-      fauxAssistantMessage("标题"),
     ]);
     daemon = await startDaemon({ paths, config: config({ toolPolicy: { bash: "deny" } }), log: createLogger(), models: models() });
     await chat("hi");
@@ -162,7 +159,6 @@ describe("startDaemon", () => {
         systemPrompt = getCurrentSystemPrompt(ctx.messages);
         return fauxAssistantMessage("ok");
       },
-      fauxAssistantMessage("标题"),
     ]);
     daemon = await startDaemon({ paths, config: config({ toolPolicy: { bash: "deny" }, vault: { path: join(dir, "notes") } }), log: createLogger(), models: models() });
     await chat("hi");
@@ -179,7 +175,6 @@ describe("startDaemon", () => {
         systemPrompt = getCurrentSystemPrompt(ctx.messages);
         return fauxAssistantMessage("ok");
       },
-      fauxAssistantMessage("标题"),
     ]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     await chat("hi");
@@ -192,7 +187,7 @@ describe("startDaemon", () => {
     await mkdir(join(workspace, "skills", "custom"), { recursive: true });
     await writeFile(join(workspace, "skills", "custom", "SKILL.md"), "---\nname: custom\ndescription: Custom test skill\n---\nFull secret body\n");
     let prompt = "";
-    faux.setResponses([(ctx) => { prompt = getCurrentSystemPrompt(ctx.messages); return fauxAssistantMessage("ok"); }, fauxAssistantMessage("标题")]);
+    faux.setResponses([(ctx) => { prompt = getCurrentSystemPrompt(ctx.messages); return fauxAssistantMessage("ok"); }]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     const id = await chat("hi");
     expect(prompt).toContain("Custom test skill");
@@ -212,7 +207,7 @@ describe("startDaemon", () => {
   it("binds schedule to the calling web session and marks delivery without owner settlement", async () => {
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("schedule", { action: "create", name: "test", schedule: { once: new Date(Date.now() + 1700).toISOString() }, prompt: "scheduled hello" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("created"), fauxAssistantMessage("标题"), fauxAssistantMessage("scheduled reply"),
+      fauxAssistantMessage("created"), fauxAssistantMessage("scheduled reply"),
     ]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     const id = await chat("schedule it");
@@ -234,7 +229,6 @@ describe("startDaemon", () => {
     const respond: FauxResponseFactory = async (ctx) => {
       const system = getCurrentSystemPrompt(ctx.messages);
       const last = ctx.messages.at(-1);
-      if (system.includes("You title a conversation")) return fauxAssistantMessage("标题");
       if (system.includes("background task the owner handed off")) {
         if (last?.role === "user") {
           workerPrompt = typeof last.content === "string" ? last.content : "";
@@ -399,7 +393,7 @@ describe("startDaemon", () => {
   it("wires feel without approval and persists its temporary emotion", async () => {
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("feel", { mood: 10, reason: "开心" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("ok"), fauxAssistantMessage("标题"),
+      fauxAssistantMessage("ok"),
     ]);
     daemon = await startDaemon({ paths, config: config(), log: createLogger(), models: models() });
     await chat("记录情绪");

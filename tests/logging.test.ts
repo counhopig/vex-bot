@@ -67,7 +67,6 @@ describe("daemon logging", () => {
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("feel", { mood: 5, reason: "开心" }), { stopReason: "toolUse" }),
       fauxAssistantMessage("好的，记下了"),
-      fauxAssistantMessage("标题"),
     ]);
     await start();
     client!.send({ type: "create_session" });
@@ -97,7 +96,6 @@ describe("daemon logging", () => {
     faux.setResponses([
       fauxAssistantMessage(fauxToolCall("bash", { command: "echo hi" }, { id: "c1" }), { stopReason: "toolUse" }),
       fauxAssistantMessage("完成"),
-      fauxAssistantMessage("标题"),
     ]);
     await start();
     client!.send({ type: "create_session" });

@@ -23,13 +23,12 @@ afterEach(async () => {
   await removeTmpDir(dir);
 });
 
-function makeManager(generateTitle?: (u: string, a: string) => Promise<string>, extra: Partial<SessionManagerOptions> = {}) {
+function makeManager(extra: Partial<SessionManagerOptions> = {}) {
   const bus = new EventBus();
   bus.on((e) => busEvents.push(e));
   const manager = new SessionManager({
     paths,
     bus,
-    generateTitle,
     idleTimeoutMs: 0,
     ...extra,
     openSession: (key, transcriptPath, windowLabel) =>
@@ -89,61 +88,51 @@ describe("SessionManager", () => {
     expect(a).toBe(b);
   });
 
-  it("titles a web session after its first reply", async () => {
+  it("titles a web session from its first owner message without another model response", async () => {
     faux = createFaux();
     faux.setResponses([fauxAssistantMessage("推荐耶加雪菲"), fauxAssistantMessage("不客气")]);
-    const generateTitle = vi.fn(async (_user: string, _assistant: string) => "咖啡推荐");
-    const manager = makeManager(generateTitle);
+    const manager = makeManager();
     await manager.init();
     const meta = await manager.createWeb();
     const session = await manager.get(webSessionKey(meta.id));
     session.send("推荐咖啡");
     await session.whenIdle();
-    await vi.waitFor(() => expect(manager.listWeb()[0]).toMatchObject({ title: "咖啡推荐", titled: true }));
+    await vi.waitFor(() => expect(manager.listWeb()[0]).toMatchObject({ title: "推荐咖啡", titled: true }));
+    expect(faux.state.callCount).toBe(1);
     session.send("谢谢");
     await session.whenIdle();
-    expect(generateTitle).toHaveBeenCalledTimes(1);
-    expect(generateTitle).toHaveBeenCalledWith("推荐咖啡", "推荐耶加雪菲");
+    expect(manager.listWeb()[0]).toMatchObject({ title: "推荐咖啡", titled: true });
+    expect(faux.state.callCount).toBe(2);
+  });
+
+  it.each([
+    { name: "leading blank lines", message: "\n\n  推荐咖啡  \n第二行", title: "推荐咖啡" },
+    { name: "the 20-character limit", message: "1234567890123456789012345", title: "12345678901234567890" },
+  ])("applies $name when deriving a local title", async ({ message, title }) => {
+    faux = createFaux();
+    faux.setResponses([fauxAssistantMessage("reply")]);
+    const manager = makeManager();
+    await manager.init();
+    const meta = await manager.createWeb();
+    const session = await manager.get(webSessionKey(meta.id));
+    session.send(message);
+    await session.whenIdle();
+    await vi.waitFor(() => expect(manager.listWeb()[0]).toMatchObject({ title, titled: true }));
+    expect(faux.state.callCount).toBe(1);
   });
 
   it("does not auto-title a renamed session", async () => {
     faux = createFaux();
     faux.setResponses([fauxAssistantMessage("x")]);
-    const generateTitle = vi.fn(async (_user: string, _assistant: string) => "自动");
-    const manager = makeManager(generateTitle);
+    const manager = makeManager();
     await manager.init();
     const meta = await manager.createWeb();
     await manager.renameWeb(meta.id, "  我的标题  ");
     const session = await manager.get(webSessionKey(meta.id));
     session.send("hi");
     await session.whenIdle();
-    expect(generateTitle).not.toHaveBeenCalled();
     expect(manager.listWeb()[0]?.title).toBe("我的标题");
     expect(manager.windowLabel(webSessionKey(meta.id))).toBe('WebChat conversation "我的标题"');
-  });
-
-  it("keeps an owner rename when an automatic title finishes during its save", async () => {
-    faux = createFaux();
-    faux.setResponses([fauxAssistantMessage("reply")]);
-    let finishTitle!: (title: string) => void;
-    const generateTitle = vi.fn(() => new Promise<string>((resolve) => { finishTitle = resolve; }));
-    const manager = makeManager(generateTitle);
-    await manager.init();
-    try {
-      const meta = await manager.createWeb();
-      const session = await manager.get(webSessionKey(meta.id));
-      session.send("hello");
-      await session.whenIdle();
-      expect(generateTitle).toHaveBeenCalledTimes(1);
-      const renaming = manager.renameWeb(meta.id, "Owner title");
-      finishTitle("Automatic title");
-      await renaming;
-      // A following index transaction waits for the generated title's queued update.
-      await manager.createWeb();
-      expect(manager.listWeb().find((entry) => entry.id === meta.id)?.title).toBe("Owner title");
-      const index = JSON.parse(await readFile(join(paths.webSessions, "index.json"), "utf8")) as { id: string; title: string }[];
-      expect(index.find((entry) => entry.id === meta.id)?.title).toBe("Owner title");
-    } finally { await manager.shutdown(); }
   });
 
   it("orders sessions by latest activity", async () => {
@@ -166,7 +155,7 @@ describe("SessionManager", () => {
     faux = createFaux();
     faux.setResponses([fauxAssistantMessage("x")]);
     const deleted: string[] = [];
-    const manager = makeManager(undefined, { onDeleted: (key) => deleted.push(key) });
+    const manager = makeManager({ onDeleted: (key) => deleted.push(key) });
     await manager.init();
     const meta = await manager.createWeb();
     const session = await manager.get(webSessionKey(meta.id));
@@ -358,7 +347,7 @@ describe("SessionManager", () => {
 describe("SessionManager idle eviction", () => {
   const IDLE = 60_000;
   let now: number;
-  const managerWithClock = (retain?: (key: string) => boolean) => makeManager(undefined, { idleTimeoutMs: IDLE, now: () => now, ...(retain ? { retain } : {}) });
+  const managerWithClock = (retain?: (key: string) => boolean) => makeManager({ idleTimeoutMs: IDLE, now: () => now, ...(retain ? { retain } : {}) });
   beforeEach(() => { now = Date.parse("2026-10-11T10:00:00Z"); });
 
   async function chatOnce(manager: SessionManager, text: string): Promise<{ key: string; session: Session }> {
