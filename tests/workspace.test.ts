@@ -102,6 +102,17 @@ describe("appendWorkspaceFileOnce", () => {
     expect(await readFile(note, "utf8")).toBe(`${marker}\nremembered fact\n\n<!-- vex-compaction:checkpoint-2 -->\nsecond fact\n`);
   });
 
+  it("preserves the mode of an existing empty note", async () => {
+    const note = join(dir, "memory", "2026-10-11.md");
+    await mkdir(join(dir, "memory"), { recursive: true });
+    await writeFile(note, "", { encoding: "utf8", mode: 0o600 });
+
+    await workspace.appendWorkspaceFileOnce(note, "<!-- checkpoint -->", "remembered");
+
+    expect((await stat(note)).mode & 0o777).toBe(0o600);
+    expect(await readFile(note, "utf8")).toBe("<!-- checkpoint -->\nremembered\n");
+  });
+
   it("leaves the original intact after a write failure and retries one complete entry", async () => {
     const note = join(dir, "memory", "2026-10-11.md");
     await mkdir(join(dir, "memory"), { recursive: true });

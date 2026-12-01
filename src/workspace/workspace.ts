@@ -57,15 +57,17 @@ export async function appendWorkspaceFileOnce(path: string, marker: string, text
   await mkdir(dirname(path), { recursive: true });
   await withFileLock(path, async (target) => {
     let current = "";
+    let exists = true;
     try {
       current = await readFile(target, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      exists = false;
     }
     if (current.includes(marker)) return;
     const separator = current ? `${current.endsWith("\n") ? "" : "\n"}\n` : "";
     const entry = `${marker.trim()}\n${text.trim()}\n`;
-    await writeFileAtomic(target, `${current}${separator}${entry}`, current === "" ? 0o644 : undefined);
+    await writeFileAtomic(target, `${current}${separator}${entry}`, exists ? undefined : 0o644);
   });
 }
 

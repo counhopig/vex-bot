@@ -160,7 +160,7 @@ Edit these Markdown files to shape Vex; the next message sees the change. WebCha
 | `MEMORY.md` | Distilled long-term facts and decisions (100 lines) | Interactive, Heartbeat, owner-task and consolidation requests |
 | `HEARTBEAT.md` | Checklist for periodic checks, and the place for any instructions to the heartbeat; empty skips the model call | At each heartbeat |
 | `memory/YYYY-MM-DD.md` | Daily notes written by the agent; editable in WebChat under Memory | Through `memory_search` |
-| `skills/<name>/SKILL.md` | Custom skills | Name and description every turn, body on demand |
+| `skills/<name>/SKILL.md` | Custom skills | Name and description for Interactive, Heartbeat and owner-task requests, body on demand; Wiki directly injects the `llm-wiki` body |
 
 The line limits in brackets are how much of each file the model sees; when a save in WebChat goes over a limit, the page says so (the file is still saved). The agent's own `write` and `edit` calls cannot take `MEMORY.md` past 100 lines or 32 KB; it has to merge or remove older entries first. Templates for these files are created on first start.
 

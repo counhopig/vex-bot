@@ -171,7 +171,7 @@ export class ContextCompactor {
     }
   }
 
-  /** Rescues and summarizes the disk-only prefix; a failure throttles the next attempt. */
+  /** Recovers the disk-only prefix through digest checkpoints and local memory projection; failures throttle retries. */
   private async recoverUnsummarizedPrefix(signal?: AbortSignal): Promise<boolean> {
     if (!this.opts.loadHistory || !this.hasUnsummarizedPrefix || this.failedRecently(signal)) return true;
     try { return await this.recoverPrefix(signal); }

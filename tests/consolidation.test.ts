@@ -93,6 +93,34 @@ describe("memory consolidation admission", () => {
     expect(edited?.notes).toEqual({ "memory/2026-10-11.md": sha256("after\n") });
   });
 
+  it("stores the admitted snapshot and readmits an edit made during a pending run", async () => {
+    const path = await writeNote("2026-10-11", "before\n");
+    let releaseRun!: () => void;
+    const runMayFinish = new Promise<void>((resolve) => { releaseRun = resolve; });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const run = vi.fn(async () => {
+      markStarted();
+      await runMayFinish;
+      return "done";
+    });
+    const { consolidation } = fixture(run);
+    const original = await consolidation.due(NOW);
+    const pending = consolidation.run(original!, new AbortController().signal);
+    await started;
+
+    await writeFile(path, "after\n", "utf8");
+    releaseRun();
+    await pending;
+
+    expect(JSON.parse(await readFile(statePath, "utf8"))).toEqual({
+      version: 1,
+      notes: { "memory/2026-10-11.md": sha256("before\n") },
+    });
+    const edited = await consolidation.due(NOW);
+    expect(edited?.notes).toEqual({ "memory/2026-10-11.md": sha256("after\n") });
+  });
+
   it("does not admit work only because a note left the seven-day window", async () => {
     await writeNote("2026-10-05", "oldest note\n");
     const { consolidation } = fixture();

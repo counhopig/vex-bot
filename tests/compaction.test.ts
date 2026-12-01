@@ -581,6 +581,40 @@ describe("context compaction", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("recovers a second durable checkpoint on reopen without duplicating the projected first", async () => {
+    const faux = createFaux();
+    const timestamp = new Date(2026, 9, 3, 12).getTime();
+    const first: CompactionRecord = {
+      kind: "compaction", through: 2, summary: "first summary", timestamp,
+      id: "019a48f5-e56c-4ac1-9e4b-c8f964b138d3", memory: "first memory",
+    };
+    const second: CompactionRecord = {
+      kind: "compaction", through: 4, summary: "second summary", timestamp,
+      id: "019a48f5-e56c-4ac1-9e4b-c8f964b138d4", memory: "second memory",
+    };
+    const messages = [user("old"), fauxAssistantMessage("old reply"), user("next"), fauxAssistantMessage("next reply"), user("current")];
+    const complete = vi.fn();
+    const save = vi.fn();
+    const opts = {
+      model: faux.getModel(), backgroundModel: faux.getModel(), workspace: dir, getApiKey: () => undefined,
+      complete, save, now: () => new Date(2026, 9, 5, 12),
+    };
+    const notePath = join(dir, "memory", "2026-10-03.md");
+
+    await new ContextCompactor(opts, first).transform(messages);
+    expect(await readFile(notePath, "utf8")).toContain("first memory");
+
+    await new ContextCompactor(opts, second).transform(messages);
+
+    const note = await readFile(notePath, "utf8");
+    for (const [record, memory] of [[first, "first memory"], [second, "second memory"]] as const) {
+      expect(note.match(new RegExp(`vex-compaction:${record.id}`, "g"))).toHaveLength(1);
+      expect(note.match(new RegExp(memory, "g"))).toHaveLength(1);
+    }
+    expect(complete).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("stops multi-batch recovery while the first saved checkpoint cannot be projected", async () => {
     const faux = createFaux();
     const history = Array.from({ length: 512 }, (_, index) => [user(`old ${index}`), fauxAssistantMessage("reply")]).flat();
