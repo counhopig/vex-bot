@@ -1,12 +1,13 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, type AssistantMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextCompactor, estimateTokens, renderMessages, type CompactionRecord } from "../src/context/compaction.js";
 import { TranscriptCursor } from "../src/context/cursor.js";
 import { Session } from "../src/core/session.js";
 import { appendJsonl, readJsonl } from "../src/store/jsonl.js";
+import { TraceStore } from "../src/trace/store.js";
 import { createFaux, fauxStreamFn } from "./helpers/faux.js";
 import { makeTmpDir, removeTmpDir } from "./helpers/tmp.js";
 
@@ -55,6 +56,52 @@ describe("context compaction", () => {
     expect(complete).toHaveBeenCalledTimes(calls);
     expect((await restored.historyPage()).items).toHaveLength(100);
     await restored.dispose();
+  });
+
+  it("records direct summary usage in both the run trace and provider usage transcript", async () => {
+    const path = join(dir, "traced-summary.jsonl");
+    await appendJsonl(path, user("older request ".repeat(100)));
+    await appendJsonl(path, fauxAssistantMessage("older reply"));
+    const store = new TraceStore({ dir: join(dir, "traces") });
+    await store.open();
+    const summaryUsage: AssistantMessage["usage"] = {
+      input: 11, output: 5, cacheRead: 3, cacheWrite: 2, totalTokens: 21,
+      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
+    };
+    const mainUsage: AssistantMessage["usage"] = {
+      input: 7, output: 3, cacheRead: 2, cacheWrite: 1, totalTokens: 13,
+      cost: { input: 4, output: 3, cacheRead: 2, cacheWrite: 1, total: 10 },
+    };
+    const complete = vi.fn(async () => ({ ...fauxAssistantMessage("compact summary"), usage: summaryUsage }));
+    const streamFn = (async () => {
+      const message = { ...fauxAssistantMessage("visible reply"), usage: mainUsage };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "done", reason: "stop", message });
+      stream.end(message);
+      return stream;
+    }) satisfies import("@earendil-works/pi-agent-core").StreamFn;
+    const model = { ...createFaux().getModel(), contextWindow: 1000, maxTokens: 100 };
+    const session = await Session.open({
+      key: "web:compaction", transcriptPath: path, model, tools: [], streamFn, getApiKey: () => undefined,
+      buildSystemPrompt: async () => "SYSTEM", emit: () => {}, trace: store.scope("web:compaction"),
+      compaction: { backgroundModel: model, complete, workspace: dir, keepTurns: 1, threshold: 0.1 },
+    });
+
+    session.send("current request");
+    await session.whenIdle();
+    await session.dispose();
+    await store.flush();
+
+    expect(complete).toHaveBeenCalledOnce();
+    const summary = (await store.list()).runs[0]!;
+    const events = await store.read(summary.id);
+    const directEnd = events.find((event) => event.type === "llm_end" && event.text === "compact summary");
+    expect(directEnd).toMatchObject({ usage: { input: 11, output: 5, cacheRead: 3, cacheWrite: 2 } });
+    expect(summary).toMatchObject({ llmCalls: 2, input: 26, output: 8 });
+    const records = await readJsonl<{ type?: string; usage?: AssistantMessage["usage"] }>(path);
+    const usageRecords = records.filter((record) => record.type === "provider_usage");
+    expect(usageRecords).toHaveLength(1);
+    expect(usageRecords[0]?.usage).toEqual(summaryUsage);
   });
 
   it("does not checkpoint over an unrecovered prefix when a recovery batch fails", async () => {
