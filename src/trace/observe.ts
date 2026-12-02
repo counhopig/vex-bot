@@ -1,6 +1,7 @@
 import type { AgentEvent, BeforeToolCallContext, BeforeToolCallResult, StreamFn } from "@earendil-works/pi-agent-core";
-import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type Context, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools, type Api, type AssistantMessage, type Context, type Model, type TranscriptContext } from "@earendil-works/pi-ai";
 import { estimateProviderInput, tokenEstimate } from "../context/budget.js";
+import type { CompleteFn } from "../providers/models.js";
 import type { RunTrace } from "./store.js";
 import type { ContextBreakdown } from "./types.js";
 
@@ -41,6 +42,62 @@ function json(value: unknown): string {
 
 const lastSystem = new WeakMap<RunTrace, string>();
 
+type LlmMessage = Pick<AssistantMessage, "content" | "stopReason" | "errorMessage"> & { usage?: AssistantMessage["usage"] };
+
+function startLlm(run: RunTrace, model: Model<Api>, context: TranscriptContext | Context) {
+  const id = run.nextId("llm");
+  try {
+    const system = systemText(context);
+    const changed = lastSystem.get(run) !== system;
+    lastSystem.set(run, system);
+    run.record({ type: "llm_start", id, model: `${model.provider}/${model.id}`, context: contextBreakdown(context), ...(changed ? { system } : {}) });
+  } catch {
+    run.record({ type: "llm_start", id, model: `${model.provider}/${model.id}`, context: { system: 0, tools: 0, conversation: 0, messages: context.messages.length, total: 0 } });
+  }
+  const started = Date.now();
+  return {
+    finish(message: LlmMessage, firstToken?: number) {
+      const thinking = message.content.flatMap((part) => part.type === "thinking" ? [part.thinking] : []).join("\n");
+      const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
+      const usage = message.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      run.record({ type: "llm_end", id, ms: Date.now() - started, ...(firstToken !== undefined ? { ttftMs: firstToken - started } : {}),
+        usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite }, stopReason: message.stopReason,
+        ...(message.errorMessage ? { error: message.errorMessage } : {}), ...(thinking ? { thinking } : {}), ...(text ? { text } : {}),
+        toolCalls: message.content.flatMap((part) => part.type === "toolCall" ? [{ id: part.id, name: part.name }] : []) });
+    },
+  };
+}
+
+/**
+ * Records a direct provider completion as an `llm` step, preserving its result or thrown error.
+ * Returned usage is forwarded even when the assistant message itself is an error result.
+ */
+export function tracedComplete(
+  complete: CompleteFn,
+  current: () => RunTrace | undefined,
+  onUsage?: (usage: AssistantMessage["usage"]) => void,
+): CompleteFn {
+  return async (model, context, options) => {
+    const run = current();
+    if (!run) {
+      const message = await complete(model, context, options);
+      onUsage?.(message.usage);
+      return message;
+    }
+    const step = startLlm(run, model, context);
+    let message: AssistantMessage;
+    try {
+      message = await complete(model, context, options);
+    } catch (error) {
+      step.finish({ content: [], stopReason: "error", errorMessage: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+    step.finish(message);
+    onUsage?.(message.usage);
+    return message;
+  };
+}
+
 /**
  * Records every provider request made through `stream` as an `llm` step of the current run: the
  * context it carried, time to the first generated token, usage and what came back. The system
@@ -50,26 +107,9 @@ export function tracedStream(stream: StreamFn, current: () => RunTrace | undefin
   return async (model, context, options) => {
     const run = current();
     if (!run) return stream(model, context, options);
-    const id = run.nextId("llm");
-    try {
-      const system = systemText(context);
-      const changed = lastSystem.get(run) !== system;
-      lastSystem.set(run, system);
-      run.record({ type: "llm_start", id, model: `${model.provider}/${model.id}`, context: contextBreakdown(context), ...(changed ? { system } : {}) });
-    } catch {
-      run.record({ type: "llm_start", id, model: `${model.provider}/${model.id}`, context: { system: 0, tools: 0, conversation: 0, messages: context.messages.length, total: 0 } });
-    }
-    const started = Date.now();
+    const step = startLlm(run, model, context);
     let firstToken: number | undefined;
-    const finish = (message: Pick<AssistantMessage, "content" | "stopReason" | "errorMessage"> & { usage?: AssistantMessage["usage"] }) => {
-      const thinking = message.content.flatMap((part) => part.type === "thinking" ? [part.thinking] : []).join("\n");
-      const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
-      const usage = message.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-      run.record({ type: "llm_end", id, ms: Date.now() - started, ...(firstToken !== undefined ? { ttftMs: firstToken - started } : {}),
-        usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite }, stopReason: message.stopReason,
-        ...(message.errorMessage ? { error: message.errorMessage } : {}), ...(thinking ? { thinking } : {}), ...(text ? { text } : {}),
-        toolCalls: message.content.flatMap((part) => part.type === "toolCall" ? [{ id: part.id, name: part.name }] : []) });
-    };
+    const finish = (message: LlmMessage) => step.finish(message, firstToken);
     let upstream;
     try {
       upstream = await stream(model, context, options);

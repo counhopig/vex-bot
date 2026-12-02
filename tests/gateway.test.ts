@@ -50,6 +50,7 @@ afterEach(async () => {
   await gateway?.stop();
   gateway = undefined;
   sessions = undefined;
+  await traces?.flush();
   await removeTmpDir(dir);
 });
 

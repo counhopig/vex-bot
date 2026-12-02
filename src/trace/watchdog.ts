@@ -60,6 +60,7 @@ export interface WatchdogOptions {
   deliver: (text: string, signal: AbortSignal) => Promise<void>;
   /** False when the check is to be recorded instead of run; absent, it runs. */
   admit?: (request: TriggerRequest) => boolean;
+  onSkip?: (reason: string) => void;
   now?: () => number;
 }
 
@@ -73,7 +74,7 @@ export function createWatchdog(opts: WatchdogOptions): (signal: AbortSignal) => 
   return async (signal) => {
     const until = now();
     const runs = await anomaliesSince(opts.traces, since);
-    if (runs.length === 0) { since = until; return; }
+    if (runs.length === 0) { since = until; opts.onSkip?.("no-anomalies"); return; }
     signal.throwIfAborted();
     const prompt = watchdogPrompt(runs);
     // A recorded check moves its window on: nothing looked into these runs, so they are not offered again.

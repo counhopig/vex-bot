@@ -88,6 +88,7 @@ WeChat commands: `/stop` interrupts the current reply; `/y 3`, `/ya 3` and `/n 3
 ├── index.sqlite                search index; rebuildable
 ├── schedules.json              scheduled messages
 ├── triggers.jsonl              work recorded instead of run, kept seven days
+├── state/consolidation.json    content hashes admitted by the last successful consolidation
 ├── state/mood.json             mood values and outreach counters
 ├── wechat/                     credentials.json, state.json (0600); directory 0700
 ├── logs/vexd.log
@@ -98,11 +99,15 @@ Transcripts, workspace, `config.yaml`, `schedules.json`, `state/` and `wechat/` 
 
 ## Logs
 
-`vex logs -f` (or `docker-compose logs -f`) follows `logs/vexd.log`, one JSON object per line. At the default level it records: startup with a configuration summary (models, WeChat, MCP servers, search provider, speech to text), each message received (source and length), each run's start and duration, every tool call (name and a shortened summary), replies (length and stop reason), approvals requested and answered, scheduled messages, heartbeat and consolidation runs, context compaction, MCP connections, WeChat traffic (lengths only), saved settings (keys only) and restarts, plus all warnings and errors. Message and reply text, API keys and cookies are never logged. Set `VEX_LOG_LEVEL=debug` for more detail.
+`vex logs -f` (or `docker-compose logs -f`) follows `logs/vexd.log`, one JSON object per line. At the default level it records: startup with a configuration summary (models, WeChat, MCP servers, search provider, speech to text), each message received (source and length), each run's start and duration, every tool call (name and a shortened summary), replies (length and stop reason), approvals requested and answered, scheduled messages, heartbeat and consolidation runs, context compaction, MCP connections, WeChat traffic (lengths only), saved settings (keys only) and restarts, plus all warnings and errors. Message and reply text, API keys and cookies are never logged.
+
+Set `VEX_LOG_LEVEL=debug` for more detail, including `background check found no work` with a fixed source and a stable reason: consolidation `empty`/`unchanged`, Heartbeat `inactive`/`blank`, outreach `not-available`/`not-due`, Watchdog `no-anomalies`, and Wiki `not-open`/`backoff`/`not-due`/`no-work`. These entries describe local admission decisions only; they create no session, run trace, trigger record or provider call.
 
 ## Run traces
 
-WebChat's Traces page (sidebar, next to Settings) shows each run step by step: model calls with context size, first-token time, usage and the generated text, tool calls with arguments and results, approval waits, retries, budget checks and the outcome. Search finds runs by any text in their trace. Unlike the log, traces contain message, reply and tool text; known secrets are redacted before they are written. They live in `traces/` and are deleted after seven days.
+WebChat's Traces page (sidebar, next to Settings) shows each actual run step by step: model calls with context size, first-token time, usage and the generated text, tool calls with arguments and results, approval waits, retries, budget checks and the outcome. Every compaction leaf digest and summary merge is a separate model step in the run that triggered it, and its returned usage is included in that run. Search finds runs by any text in their trace. Unlike the log, traces contain message, reply and tool text; known secrets are redacted before they are written. They live in `traces/` and are deleted after seven days.
+
+A scheduler wakeup is not itself a run. Each autonomous source first evaluates its local predicate: no work stops before session, trace or provider creation. Admitted work in `act` mode then runs and is traced; admitted work in record-only mode instead appears in `triggers.jsonl` and WebChat's trigger list. Local title derivation likewise creates no provider call or synthetic trace.
 
 ## Approvals
 

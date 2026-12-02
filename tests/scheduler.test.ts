@@ -12,7 +12,7 @@ async function fixture(extra: Partial<SchedulerOptions> = {}, hookOverrides: Par
   const dataDir = await mkdtemp(join(tmpdir(), "vex-scheduler-")); dirs.push(dataDir);
   const workspace = join(dataDir, "workspace"); await mkdir(workspace);
   let now = new Date(2026, 9, 3, 12).getTime();
-  const hooks: SchedulerHooks = { deliver: vi.fn(async () => {}), targetExists: vi.fn(() => true), runTemporary: vi.fn(async () => "done"), runHeartbeat: vi.fn(async () => null), deliverHeartbeat: vi.fn(async () => {}), checkOutreach: vi.fn(async () => {}), checkWatchdog: vi.fn(async () => {}), wikiWork: vi.fn(async () => null), runWiki: vi.fn(async () => {}), log: vi.fn(), ...hookOverrides };
+  const hooks: SchedulerHooks = { deliver: vi.fn(async () => {}), targetExists: vi.fn(() => true), consolidationWork: vi.fn(async () => null), runConsolidation: vi.fn(async () => {}), runHeartbeat: vi.fn(async () => null), deliverHeartbeat: vi.fn(async () => {}), checkOutreach: vi.fn(async () => {}), checkWatchdog: vi.fn(async () => {}), wikiWork: vi.fn(async () => null), runWiki: vi.fn(async () => {}), log: vi.fn(), ...hookOverrides };
   const scheduler = new Scheduler({ dataDir, workspace, hooks, now: () => now, heartbeat: { every: "30m", activeHours: ["08:00", "22:00"] }, ...extra }); schedulers.push(scheduler);
   return { scheduler, dataDir, workspace, hooks, time: () => now, advance: (ms: number) => { now += ms; }, flush: async () => { await new Promise(resolve => setImmediate(resolve)); } };
 }
@@ -114,6 +114,38 @@ describe("scheduler", () => {
     f.advance(10 * 3_600_000); await f.scheduler.tick(); await settle(); expect(f.hooks.runHeartbeat).toHaveBeenCalledTimes(2);
   });
 
+  it("reports inactive and blank heartbeats without starting or recording a run", async () => {
+    const inactiveSkip = vi.fn();
+    const inactiveAdmit = vi.fn(() => false);
+    const inactive = await fixture({ onSkip: inactiveSkip }, { admitTrigger: inactiveAdmit });
+    await inactive.scheduler.start();
+    inactive.advance(10 * 3_600_000);
+    await inactive.scheduler.tick();
+    await inactive.flush();
+
+    expect(inactiveSkip).toHaveBeenCalledWith("inactive");
+    expect(inactive.hooks.runHeartbeat).not.toHaveBeenCalled();
+    expect(inactiveAdmit).not.toHaveBeenCalled();
+
+    const blankSkip = vi.fn();
+    const blankAdmit = vi.fn(() => false);
+    const blank = await fixture({ onSkip: blankSkip }, { admitTrigger: blankAdmit });
+    await blank.scheduler.start();
+    const settle = () => Promise.allSettled([...(blank.scheduler as any).running.values()]);
+    blank.advance(30 * 60_000);
+    await blank.scheduler.tick();
+    await settle();
+    await writeFile(join(blank.workspace, "HEARTBEAT.md"), " \n");
+    blank.advance(30 * 60_000);
+    await blank.scheduler.tick();
+    await settle();
+
+    expect(blankSkip).toHaveBeenNthCalledWith(1, "blank");
+    expect(blankSkip).toHaveBeenNthCalledWith(2, "blank");
+    expect(blank.hooks.runHeartbeat).not.toHaveBeenCalled();
+    expect(blankAdmit).not.toHaveBeenCalled();
+  });
+
   it("records a heartbeat and a due task instead of running them when their source is set to record only", async () => {
     const admitTrigger = vi.fn(() => false);
     const f = await fixture({}, { admitTrigger }); await f.scheduler.start();
@@ -127,11 +159,25 @@ describe("scheduler", () => {
     expect(f.hooks.deliver).not.toHaveBeenCalled();
   });
 
-  it("runs daily consolidation with seven dated notes and checks outreach", async () => {
-    const f = await fixture(); await f.scheduler.start(); f.advance(15 * 3_600_000); await f.scheduler.tick();
-    await vi.waitFor(() => expect(f.hooks.runTemporary).toHaveBeenCalledWith(expect.stringContaining("memory/2026-10-04.md"), "consolidation", expect.any(AbortSignal)));
-    expect(vi.mocked(f.hooks.runTemporary).mock.calls[0]?.[0].match(/memory\/\d{4}-\d{2}-\d{2}\.md/g)).toHaveLength(7);
+  it("skips unchanged consolidation material and runs when changed material is offered", async () => {
+    const work = { prompt: "Consolidate changed notes", notes: { "memory/2026-10-04.md": "new-hash" } };
+    const consolidationWork = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(work);
+    const f = await fixture({}, { consolidationWork }); await f.scheduler.start();
+    f.advance(15 * 3_600_000); await f.scheduler.tick(); await f.flush();
+    expect(consolidationWork).toHaveBeenCalledWith(f.time());
+    expect(f.hooks.runConsolidation).not.toHaveBeenCalled();
+    f.advance(24 * 3_600_000); await f.scheduler.tick();
+    await vi.waitFor(() => expect(f.hooks.runConsolidation).toHaveBeenCalledWith(work, expect.any(AbortSignal)));
     expect(f.hooks.checkOutreach).toHaveBeenCalled();
+  });
+
+  it("records detected consolidation instead of running it when its source is record only", async () => {
+    const work = { prompt: "Consolidate changed notes", notes: { "memory/2026-10-04.md": "new-hash" } };
+    const admitTrigger = vi.fn(() => false);
+    const f = await fixture({}, { consolidationWork: vi.fn(async () => work), admitTrigger });
+    await f.scheduler.start(); f.advance(15 * 3_600_000); await f.scheduler.tick(); await f.flush();
+    expect(admitTrigger).toHaveBeenCalledWith({ source: "consolidation", title: "Daily memory consolidation", text: work.prompt });
+    expect(f.hooks.runConsolidation).not.toHaveBeenCalled();
   });
   it("starts the wiki work it is offered without waiting for the cadence", async () => {
     let resolveBootstrap!: () => void;

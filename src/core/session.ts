@@ -19,7 +19,7 @@ import { PROVIDER_OVERLOADED, withProviderFailures } from "../providers/errors.j
 import { JsonlAppender } from "../store/jsonl.js";
 import { summarizeArgs } from "../tools/summary.js";
 import type { RunTrace, TraceScope } from "../trace/store.js";
-import { toolTracer, tracedGate, tracedStream } from "../trace/observe.js";
+import { toolTracer, tracedComplete, tracedGate, tracedStream } from "../trace/observe.js";
 import type { HistoryItem, SessionEvent, TurnStatus } from "./events.js";
 import { HistoryWindow, TranscriptHistory } from "./history.js";
 import { attachTranscriptMeta, isNotice, noticeAssistantMessage, scanTranscript, transcriptMeta, withRun } from "./transcript.js";
@@ -42,7 +42,7 @@ export interface SessionOptions {
   emit: (event: SessionEvent) => void;
   onError?: (err: unknown) => void;
   retry?: { attempts: number; baseDelayMs: number };
-  compaction?: Omit<CompactionOptions, "model" | "streamFn" | "getApiKey" | "save" | "loadHistory" | "cursor">;
+  compaction?: Omit<CompactionOptions, "model" | "getApiKey" | "save" | "loadHistory" | "cursor">;
   onRunEnd?: () => Promise<void>;
   onOwnerMessage?: () => void;
   onOwnerInteraction?: (count: number) => Promise<void>;
@@ -151,7 +151,10 @@ export class Session {
     this.recentHistory = history;
     this.transcriptHistory = new TranscriptHistory(opts.transcriptPath);
     this.compactor = opts.compaction ? new ContextCompactor({
-      ...opts.compaction, model: opts.model, streamFn: opts.streamFn, getApiKey: opts.getApiKey, initialOffset: window.offset,
+      ...opts.compaction, model: opts.model, getApiKey: opts.getApiKey, initialOffset: window.offset,
+      complete: tracedComplete(opts.compaction.complete, this.currentTrace, (usage) => {
+        this.pendingProviderUsage = addUsage(this.pendingProviderUsage, usage);
+      }),
       loadHistory: async function* () {
         for await (const entry of scanTranscript(opts.transcriptPath)) {
           if (entry.type === "message") yield entry.message;

@@ -52,6 +52,25 @@ export async function appendWorkspaceFile(path: string, text: string): Promise<v
   await withFileLock(path, (target) => appendFile(target, text, "utf8"));
 }
 
+/** Appends a marked entry only when that exact marker is absent from the locked file. */
+export async function appendWorkspaceFileOnce(path: string, marker: string, text: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await withFileLock(path, async (target) => {
+    let current = "";
+    let exists = true;
+    try {
+      current = await readFile(target, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      exists = false;
+    }
+    if (current.includes(marker)) return;
+    const separator = current ? `${current.endsWith("\n") ? "" : "\n"}\n` : "";
+    const entry = `${marker.trim()}\n${text.trim()}\n`;
+    await writeFileAtomic(target, `${current}${separator}${entry}`, exists ? undefined : 0o644);
+  });
+}
+
 export const DAILY_NOTE = /^memory\/\d{4}-\d{2}-\d{2}\.md$/;
 
 /** Daily notes as workspace paths, newest first. */

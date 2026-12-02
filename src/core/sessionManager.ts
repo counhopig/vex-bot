@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { VexPaths } from "../paths.js";
 import type { EventBus, VexEvent } from "./events.js";
 import type { Session } from "./session.js";
+import { cleanTitle } from "./title.js";
 import { WebSessionIndex, type WebSessionMeta } from "./webSessions.js";
 
 import { DEVICE_SESSION_KEY, WECHAT_SESSION_KEY, webSessionId, webSessionKey } from "./sessionKey.js";
@@ -15,7 +16,6 @@ export interface SessionManagerOptions {
   paths: VexPaths;
   bus: EventBus;
   openSession: (key: string, transcriptPath: string, windowLabel: () => string) => Promise<Session>;
-  generateTitle?: (userText: string, assistantText: string) => Promise<string>;
   onError?: (err: unknown) => void;
   /** A WebChat session unused this long is disposed and reopened from its transcript on next use; 0 keeps every session. */
   idleTimeoutMs?: number;
@@ -245,16 +245,16 @@ export class SessionManager {
         .catch((err: unknown) => this.opts.onError?.(err));
     } else if (e.kind === "assistant_message" && e.stopReason !== "aborted" && e.text) {
       const userText = this.untitledFirstMessage.get(id);
-      if (userText === undefined || !this.opts.generateTitle) return;
+      if (userText === undefined) return;
       this.untitledFirstMessage.delete(id);
-      void this.applyTitle(id, userText, e.text);
+      void this.applyTitle(id, userText);
     }
   }
 
-  private async applyTitle(id: string, userText: string, assistantText: string): Promise<void> {
+  private async applyTitle(id: string, userText: string): Promise<void> {
     try {
-      const title = await this.opts.generateTitle!(userText, assistantText);
-      if (this.isDeleting(webSessionKey(id))) return;
+      const title = cleanTitle(userText);
+      if (!title || this.isDeleting(webSessionKey(id))) return;
       const updated = await this.index.setTitleIfUntitled(id, title);
       if (updated) this.opts.bus.emit({ type: "sessions_changed" });
     } catch (err) {

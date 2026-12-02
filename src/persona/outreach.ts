@@ -13,6 +13,7 @@ export interface OutreachDeps {
   inbound: () => number;
   /** False when a proactive chat is to be recorded instead of started; absent, it starts. */
   admit?: (request: TriggerRequest) => boolean;
+  onSkip?: (reason: string) => void;
   log: Logger;
 }
 
@@ -24,9 +25,13 @@ export function createOutreachCheck(deps: OutreachDeps): (signal: AbortSignal) =
   const { persona } = deps;
   return async (signal) => {
     const wechat = deps.wechat();
-    if (!wechat?.available) return;
+    if (!wechat?.available) { deps.onSkip?.("not-available"); return; }
     const session = await deps.session();
-    if (!wechat.available || !persona.shouldOutreach(!session.busy)) { await persona.save(); return; }
+    if (!wechat.available || !persona.shouldOutreach(!session.busy)) {
+      deps.onSkip?.(wechat.available ? "not-due" : "not-available");
+      await persona.save();
+      return;
+    }
     const inboundBefore = deps.inbound();
     const prompt = persona.outreachPrompt(formatNow(new Date(), Intl.DateTimeFormat().resolvedOptions().timeZone));
     if (deps.admit?.({ source: PROACTIVE_CHAT_SOURCE, title: "Proactive chat", text: prompt }) === false) {

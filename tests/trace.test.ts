@@ -1,11 +1,13 @@
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Session } from "../src/core/session.js";
+import type { CompleteFn } from "../src/providers/models.js";
 import { createDelegateTool } from "../src/tools/delegate.js";
+import { tracedComplete } from "../src/trace/observe.js";
 import { TraceStore } from "../src/trace/store.js";
 import type { TraceEvent } from "../src/trace/types.js";
 import { createFaux, fauxStreamFn } from "./helpers/faux.js";
@@ -149,6 +151,104 @@ describe("TraceStore", () => {
     expect(summary.delivered).toBe(false);
     expect(types(await reopened.read(summary.id))).toEqual(["run_start", "run_end", "delivery"]);
     expect(seen).toEqual(["run_start", "run_end", "delivery"]);
+  });
+});
+
+describe("direct completion traces", () => {
+  it("records context, results and usage without changing the provider response", async () => {
+    const store = await openStore();
+    const scope = store.scope("web:direct");
+    scope.begin({ session: "web:direct", source: "owner", model: "faux/faux-1", text: "summarize" });
+    const model = createFaux().getModel();
+    const context: Context = { messages: [
+      { role: "system", content: "SYS", timestamp: 0 },
+      { role: "user", content: "hello", timestamp: 0 },
+    ] };
+    const usage: AssistantMessage["usage"] = {
+      input: 11, output: 7, cacheRead: 3, cacheWrite: 2, totalTokens: 23,
+      cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 },
+    };
+    const response = { ...fauxAssistantMessage([fauxThinking("concise"), fauxText("direct summary")]), usage };
+    const forwarded: AssistantMessage["usage"][] = [];
+    const provider: CompleteFn = async () => response;
+    const complete = tracedComplete(provider, () => scope.current, (actual) => forwarded.push(actual));
+
+    const first = await complete(model, context);
+    const second = await complete(model, context);
+
+    expect(first).toBe(response);
+    expect(second).toBe(response);
+    expect(first.content).toContainEqual({ type: "text", text: "direct summary" });
+    expect(forwarded).toEqual([usage, usage]);
+    scope.finish("ok");
+    await store.flush();
+    const summary = (await store.list()).runs[0]!;
+    const events = await store.read(summary.id);
+    expect(types(events)).toEqual(["run_start", "llm_start", "llm_end", "llm_start", "llm_end", "run_end"]);
+    expect(events[1]).toMatchObject({
+      type: "llm_start", id: "llm-1", model: "faux/faux-1", system: "SYS",
+      context: { system: 1, tools: 0, conversation: 45, messages: 1, total: 46 },
+    });
+    expect(events[2]).toMatchObject({
+      type: "llm_end", id: "llm-1", usage: { input: 11, output: 7, cacheRead: 3, cacheWrite: 2 },
+      stopReason: "stop", thinking: "concise", text: "direct summary", toolCalls: [],
+    });
+    expect(events[2]).not.toHaveProperty("ttftMs");
+    expect(events[3]).toMatchObject({ type: "llm_start", id: "llm-2", model: "faux/faux-1" });
+    expect(events[3]).not.toHaveProperty("system");
+    expect(events[4]).toMatchObject({ type: "llm_end", id: "llm-2" });
+    expect(summary).toMatchObject({ llmCalls: 2, input: 32, output: 14 });
+  });
+
+  it("records a zero-usage end and rethrows the original provider error", async () => {
+    const store = await openStore();
+    const scope = store.scope("web:direct-error");
+    scope.begin({ session: "web:direct-error", source: "owner", model: "faux/faux-1", text: "summarize" });
+    const failure = new Error("provider exploded");
+    const forwarded: AssistantMessage["usage"][] = [];
+    const provider: CompleteFn = async () => { throw failure; };
+    const complete = tracedComplete(provider, () => scope.current, (usage) => forwarded.push(usage));
+
+    await expect(complete(createFaux().getModel(), { messages: [] })).rejects.toBe(failure);
+
+    expect(forwarded).toEqual([]);
+    scope.finish("error", { error: failure.message });
+    await store.flush();
+    const summary = (await store.list()).runs[0]!;
+    const events = await store.read(summary.id);
+    expect(events[1]).toMatchObject({ type: "llm_start", id: "llm-1", model: "faux/faux-1" });
+    expect(events[2]).toMatchObject({
+      type: "llm_end", id: "llm-1", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      stopReason: "error", error: "provider exploded", toolCalls: [],
+    });
+    expect(summary).toMatchObject({ llmCalls: 1, input: 0, output: 0 });
+  });
+
+  it("records and forwards usage returned with an assistant error", async () => {
+    const store = await openStore();
+    const scope = store.scope("web:assistant-error");
+    scope.begin({ session: "web:assistant-error", source: "owner", model: "faux/faux-1", text: "summarize" });
+    const usage: AssistantMessage["usage"] = {
+      input: 5, output: 2, cacheRead: 1, cacheWrite: 0, totalTokens: 8,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const response = { ...fauxAssistantMessage("", { stopReason: "error", errorMessage: "summary failed" }), usage };
+    const forwarded: AssistantMessage["usage"][] = [];
+    const provider: CompleteFn = async () => response;
+    const complete = tracedComplete(provider, () => scope.current, (actual) => forwarded.push(actual));
+
+    await expect(complete(createFaux().getModel(), { messages: [] })).resolves.toBe(response);
+
+    expect(forwarded).toEqual([usage]);
+    scope.finish("error", { error: "summary failed" });
+    await store.flush();
+    const summary = (await store.list()).runs[0]!;
+    const events = await store.read(summary.id);
+    expect(events[2]).toMatchObject({
+      type: "llm_end", id: "llm-1", usage: { input: 5, output: 2, cacheRead: 1, cacheWrite: 0 },
+      stopReason: "error", error: "summary failed",
+    });
+    expect(summary).toMatchObject({ llmCalls: 1, input: 6, output: 2 });
   });
 });
 

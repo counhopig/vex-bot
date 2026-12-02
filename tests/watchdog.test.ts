@@ -64,15 +64,30 @@ describe("watchdog", () => {
     expect(model).toHaveBeenCalledOnce();
   });
 
+  it("reports no anomalies without starting or recording a run", async () => {
+    const model = vi.fn(async () => null);
+    const admit = vi.fn(() => false);
+    const onSkip = vi.fn();
+    const check = createWatchdog({ traces: store([]), everyMs: HOUR, run: model, deliver: vi.fn(), admit, onSkip, now: () => 12 * HOUR });
+
+    await check(new AbortController().signal);
+
+    expect(onSkip).toHaveBeenCalledWith("no-anomalies");
+    expect(model).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+  });
+
   it("records the runs it would have looked into when the source is set to record only", async () => {
     let now = 12 * HOUR;
     const runs = [run("failed", { startedAt: 11.5 * HOUR, endedAt: 11.5 * HOUR + 1, outcome: "error", error: "provider down" })];
     const model = vi.fn(async () => "通知");
     const admit = vi.fn(() => false);
-    const check = createWatchdog({ traces: store(runs), everyMs: HOUR, run: model, deliver: vi.fn(), admit, now: () => now });
+    const onSkip = vi.fn();
+    const check = createWatchdog({ traces: store(runs), everyMs: HOUR, run: model, deliver: vi.fn(), admit, onSkip, now: () => now });
     await check(new AbortController().signal);
     expect(model).not.toHaveBeenCalled();
     expect(admit).toHaveBeenCalledWith({ source: "watchdog", title: "Watchdog check", text: expect.stringContaining("failed") });
+    expect(onSkip).not.toHaveBeenCalled();
 
     // The window moves on, so a later check does not offer the same runs again.
     now = 13 * HOUR;
