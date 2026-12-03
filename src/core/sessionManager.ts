@@ -46,6 +46,7 @@ export class SessionManager {
   private sweeper: ReturnType<typeof setInterval> | undefined;
   private readonly index: WebSessionIndex;
   private readonly untitledFirstMessage = new Map<string, string>();
+  private readonly pendingMetadata = new Set<Promise<void>>();
   private closing = false;
   private unsubscribe: (() => void) | undefined;
 
@@ -191,6 +192,7 @@ export class SessionManager {
     const open = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
     for (const session of open) session.stop();
     await Promise.allSettled(open.map((s) => s.dispose()));
+    await Promise.allSettled([...this.pendingMetadata]);
   }
 
   private transcriptPath(key: string): string {
@@ -239,16 +241,22 @@ export class SessionManager {
     const e = event.event;
     if (e.kind === "user_message") {
       if (!e.source && !meta.titled && !this.untitledFirstMessage.has(id)) this.untitledFirstMessage.set(id, e.text);
-      this.index
+      this.trackMetadata(this.index
         .update(id, { updatedAt: e.timestamp })
         .then(() => this.opts.bus.emit({ type: "sessions_changed" }))
-        .catch((err: unknown) => this.opts.onError?.(err));
+        .catch((err: unknown) => this.opts.onError?.(err)));
     } else if (e.kind === "assistant_message" && e.stopReason !== "aborted" && e.text) {
       const userText = this.untitledFirstMessage.get(id);
       if (userText === undefined) return;
       this.untitledFirstMessage.delete(id);
-      void this.applyTitle(id, userText);
+      this.trackMetadata(this.applyTitle(id, userText));
     }
+  }
+
+  private trackMetadata(pending: Promise<void>): void {
+    this.pendingMetadata.add(pending);
+    const forget = () => { this.pendingMetadata.delete(pending); };
+    void pending.then(forget, forget);
   }
 
   private async applyTitle(id: string, userText: string): Promise<void> {

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventBus, type VexEvent } from "../src/core/events.js";
 import { Session } from "../src/core/session.js";
 import { SessionManager, UnknownSessionError, WECHAT_SESSION_KEY, webSessionKey, type SessionManagerOptions } from "../src/core/sessionManager.js";
+import { WebSessionIndex } from "../src/core/webSessions.js";
 import { resolvePaths, type VexPaths } from "../src/paths.js";
 import { createFaux, fauxStreamFn } from "./helpers/faux.js";
 import { makeTmpDir, removeTmpDir } from "./helpers/tmp.js";
@@ -103,6 +104,42 @@ describe("SessionManager", () => {
     await session.whenIdle();
     expect(manager.listWeb()[0]).toMatchObject({ title: "推荐咖啡", titled: true });
     expect(faux.state.callCount).toBe(2);
+  });
+
+  it("waits for a pending automatic title save during shutdown", async () => {
+    faux = createFaux();
+    faux.setResponses([fauxAssistantMessage("reply")]);
+    const original = WebSessionIndex.prototype.setTitleIfUntitled;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    vi.spyOn(WebSessionIndex.prototype, "setTitleIfUntitled").mockImplementation(async function (this: WebSessionIndex, id, title) {
+      markStarted();
+      await blocked;
+      return original.call(this, id, title);
+    });
+    try {
+      const manager = makeManager();
+      await manager.init();
+      const meta = await manager.createWeb();
+      const session = await manager.get(webSessionKey(meta.id));
+      session.send("persistent title");
+      await session.whenIdle();
+      await started;
+      await session.dispose();
+      let settled = false;
+      const shutdown = manager.shutdown().then(() => { settled = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const settledBeforeRelease = settled;
+      release();
+      await vi.waitFor(() => expect(manager.listWeb()[0]).toMatchObject({ title: "persistent title", titled: true }));
+      await shutdown;
+      expect(settledBeforeRelease).toBe(false);
+    } finally {
+      release();
+      vi.restoreAllMocks();
+    }
   });
 
   it.each([
